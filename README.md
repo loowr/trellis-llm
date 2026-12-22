@@ -1,8 +1,8 @@
 # `trellis-llm` — Compute-for-Bandwidth Trellis Quantization for CPU LLM Inference
 
-> **Trading abundant idle CPU AVX2 cycles for fewer bytes read from RAM — without giving up Q4-grade model quality.**
+> **What this is for (and what it isn't):** Reduces the amount of weight data moved from RAM by trading idle CPU cycles per token. **Built specifically for single-batch (`batch = 1`) local CPU inference** — it **can and will reduce throughput under heavy multi-request batching**, where inference becomes compute-bound and weight reads are already amortized across requests.
 
-`trellis-llm` is an end-to-end **Zero-LUT Trellis Coded Quantization (TCQ)** stack built on top of `llama.cpp` (GGML) and inspired by **QTIP** (Tseng et al., NeurIPS 2024) and **Ungerboeck Trellis Coded Quantization** (1982). It introduces three custom GGUF weight formats — **`TRELLIS35`** (`3.625 bpw`, recommended), **`TRELLIS3`** (`3.125 bpw`), and **`TRELLIS2`** (`2.125 bpw`) — together with a paired Block-128 Hadamard activation format (`Q16_H128`), AVX2 zero-spill GEMV + `int8` `4×3` L1-tiled SGEMM kernels (including scattered-pointer MoE `mul_mat_id`), GPU Viterbi+GPTQ encoders (including a 35M params/sec fused Triton CUDA kernel for 35B+ MoE models), and a standalone CPU roofline probe (`trellis_advisor`).
+`trellis-llm` is an end-to-end **Zero-LUT Trellis Coded Quantization (TCQ)** stack built on top of `llama.cpp` (GGML) and inspired by **QTIP** (Tseng et al., NeurIPS 2024) and **Ungerboeck Trellis Coded Quantization** (1982). It introduces three custom GGUF weight formats — **`TRELLIS35`** (`3.625 bpw`, recommended), **`TRELLIS3`** (`3.125 bpw`), and **`TRELLIS2`** (`2.125 bpw`) — together with a paired Block-128 Hadamard activation format (`Q16_H128`), AVX2 zero-spill GEMV + `int8` `4×3` L1-tiled SGEMM kernels (including scattered-pointer MoE `mul_mat_id`), GPU Viterbi+GPTQ encoders (including a 39M params/sec fused Triton CUDA kernel for 35B+ MoE models), and a standalone CPU roofline probe (`trellis_advisor`).
 
 ---
 
@@ -170,6 +170,7 @@ pip install -r requirements.txt
 - **Self-contained C/AVX2 patch:** 11 files, ~1,528 lines, portable scalar fallbacks for all 3 formats, bit-exact verified against scalar dequantization (`rel_err < 1e-6`).
 
 ### Cons & Current Limitations
+- **Built for single-batch (`batch = 1`) local inference — NOT high-batch serving:** Because Trellis trades extra CPU decode cycles for smaller RAM reads, it **can and will reduce total throughput when batching multiple concurrent requests** (where weights are already amortized across the batch and compute, not DRAM bandwidth, is the bottleneck).
 - **Hardware dependent (DDR4 / low-bandwidth CPUs shine; fast DDR5 / lower-IPC cores don't):** On a Ryzen 7 8845HS mini-PC (DDR5 `50.55 GB/s`, 8 threads exposed), Trellis is compute-bound (`bpw* = 4.54` even for 2D) and slower than standard `Q4_0`.
 - **x86-64 AVX2 primary fast path:** Non-AVX2 CPUs (ARM NEON, Apple Silicon, AVX-512) currently fall back to portable scalar C loops (correct, not fast).
 - **Offline GPU encoding cost:** Optimal Viterbi+GPTQ encoding requires a CUDA GPU (takes ~3–4 minutes for a 1.7B model, ~16 minutes for 33B MoE data-free). It is not yet integrated into `llama-quantize` for CPU-only one-command conversion.
