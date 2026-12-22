@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.o
+*.so
+*.gguf
+*.gguf.tmp
+*.pt
+*.bin
+build/
+trellis_advisor
+trellis_bench
+trellis_eval/
+.venv/
+venv/
+.DS_Store

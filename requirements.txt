@@ -1,0 +1,5 @@
+numpy>=1.26
+torch>=2.4
+triton>=3.0
+# Only required for Hessian-GPTQ dense encoders (build_trellis*_gguf.py):
+transformers>=4.46
