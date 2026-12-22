@@ -110,7 +110,19 @@ cmake --build build --target llama-bench llama-completion llama-perplexity -j $(
 /path/to/trellis-llm/tests/run_tests.sh .
 ```
 
-### 3. Encode a Model (CUDA GPU)
+### 3. Download Pre-Encoded Models (or Encode Your Own)
+
+**Ready-to-run GGUFs on Hugging Face** (require the patched `llama-trellis` binaries above):
+- **[`loowr/LFM3-1.7B-TRELLIS-GGUF`](https://huggingface.co/loowr/LFM3-1.7B-TRELLIS-GGUF)** — `LFM3-1.7B-TRELLIS35.gguf` (`841 MiB`, recommended) & `LFM3-1.7B-TRELLIS2.gguf` (`579 MiB`)
+  ```bash
+  hf download loowr/LFM3-1.7B-TRELLIS-GGUF LFM3-1.7B-TRELLIS35.gguf --local-dir .
+  ```
+- **[`loowr/Qwen4-35B-A3B-TRELLIS35-GGUF`](https://huggingface.co/loowr/Qwen4-35B-A3B-TRELLIS35-GGUF)** — complete 2-shard `TRELLIS35` MoE + dense quantization (`26.58 GiB` total)
+  ```bash
+  hf download loowr/Qwen4-35B-A3B-TRELLIS35-GGUF --local-dir ./qwen4-trellis35
+  ```
+
+**Or encode your own model (CUDA GPU):**
 ```bash
 pip install -r requirements.txt
 ```
