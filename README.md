@@ -78,10 +78,10 @@ $$\text{bpw}^* = \frac{8 \cdot B_{\text{mem}}}{C_{\text{decode}}}$$
 
 Measured directly with [`tools/trellis_advisor.c`](tools/trellis_advisor.c):
 
-| System | CPU / RAM | B<sub>mem</sub> | C<sub>Q4_0</sub> (`bpw*`) | C<sub>T3-1D</sub> (`bpw*`) | C<sub>T2/T35-2D</sub> (`bpw*`) | Verdict |
+| System | CPU / RAM | B<sub>mem</sub> | C<sub>Q4_0</sub> (`bpw*`) | C<sub>T3-1D</sub> (`bpw*`) | C<sub>T2/T35-2D</sub> (`bpw*`) | Measured `LFM3-1.7B` `tg128` Verdict |
 |---|---|---:|---:|---:|---:|---|
-| **Desktop DDR4** | i7-9700KF (8t) / DDR4 | 37.53 GB/s | 231.7 Gw/s (`1.30`) | 83.8 Gw/s (`3.58`) | **117.0 Gw/s (`2.57`)** | **Memory-bound sweet spot!** `TRELLIS35` (`3.625`) & `TRELLIS2` (`2.125`) beat `Q4_0`/`Q4_K_M`/`Q2_K`. |
-| **Mini-PC DDR5** | Ryzen 7 8845HS (8t) / DDR5 | 50.55 GB/s | 83.3 Gw/s (`4.86`) | 51.5 Gw/s (`7.85`) | 89.1 Gw/s (`4.54`) | **Compute-bound for Trellis** at 8 threads; standard `Q4_0`/`Q4_K_M` or iGPU/eGPU is better here. |
+| **Desktop DDR4** | i7-9700KF (8t) / DDR4 | 37.53 GB/s | 231.7 Gw/s (`1.30`) | 83.8 Gw/s (`3.58`) | **117.0 Gw/s (`2.57`)** | **Memory-bound sweet spot!** `TRELLIS35` (`34.2`) & `TRELLIS2` (`40.1`) beat `Q4_0` (`31.3`) / `Q4_K_M` (`30.5`) / `Q2_K` (`37.8`). |
+| **Mini-PC DDR5** | Ryzen 7 8845HS (8t) / DDR5 | 51.90 GB/s | 83.5 Gw/s (`4.97`) | 55.8 Gw/s (`7.44`) | 89.9 Gw/s (`4.62`) | **Still 81% memory-stalled on `Q4_0`!** Real silicon: AVX2 `TRELLIS35` (`49.2 tok/s`) beats `Q4_0` (`44.2`, **+11.4%**) & `Q4_K_M` (`44.8`, **+9.9%**), cutting backend stalls `81.4% → 57.4%` (`IPC 0.91 → 2.39`). At 2-bit (`TRELLIS2`, `53.3`) and `pp128` (`260.8` vs `323.8`), AVX2-only hits its compute wall against Zen 4's AVX-512 `Q4_0`/`Q2_K` (`60.6`). |
 
 ---
 
@@ -171,7 +171,7 @@ pip install -r requirements.txt
 
 ### Cons & Current Limitations
 - **Built for single-batch (`batch = 1`) local inference — NOT high-batch serving:** Because Trellis trades extra CPU decode cycles for smaller RAM reads, it **can and will reduce total throughput when batching multiple concurrent requests** (where weights are already amortized across the batch and compute, not DRAM bandwidth, is the bottleneck).
-- **Hardware dependent (DDR4 / low-bandwidth CPUs shine; fast DDR5 / lower-IPC cores don't):** On a Ryzen 7 8845HS mini-PC (DDR5 `50.55 GB/s`, 8 threads exposed), Trellis is compute-bound (`bpw* = 4.54` even for 2D) and slower than standard `Q4_0`.
+- **Hardware dependent (bigger win on DDR4 than DDR5 with AVX2-only kernels):** On DDR4 (i7-9700KF), AVX2 `TRELLIS35` wins on both `tg128` and `pp128`, and `TRELLIS2` beats `Q2_K`. On DDR5 Zen 4 (Ryzen 7 8845HS, `51.9 GB/s`), AVX2 `TRELLIS35` still beats `Q4_0` by `+11.4%` (`49.2` vs `44.2 tok/s`) on `tg128`, but loses on `pp128` (`260.8` vs `323.8`) and 2-bit `tg128` (`53.3` vs `Q2_K`'s `60.6`) because upstream `llama.cpp` uses Zen 4 AVX-512 while our initial kernels are AVX2-only.
 - **x86-64 AVX2 primary fast path:** Non-AVX2 CPUs (ARM NEON, Apple Silicon, AVX-512) currently fall back to portable scalar C loops (correct, not fast).
 - **Offline GPU encoding cost:** Optimal Viterbi+GPTQ encoding requires a CUDA GPU (takes ~3–4 minutes for a 1.7B model, ~16 minutes for 33B MoE data-free). It is not yet integrated into `llama-quantize` for CPU-only one-command conversion.
 - **Dimension alignment constraint:** Weight rows must satisfy `K % 128 == 0` (`QK_TRELLIS = 128`). Non-aligned tensors (biases, norms, odd projections) stay in their original precision.
