@@ -15,7 +15,7 @@ if [[ ! -d "${BUILD_DIR}/bin" ]]; then
   exit 1
 fi
 
-TESTS=(test_t3_v3 test_t3_moe test_t2 test_t35 test_t35_moe)
+TESTS=(test_t3_v3 test_t3_moe test_t2 test_t35 test_t35_moe test_avx512_gemv)
 
 for t in "${TESTS[@]}"; do
   echo "=== Building & running ${t} ==="

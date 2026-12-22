@@ -2,7 +2,7 @@
 
 > **What this is for (and what it isn't):** Reduces the amount of weight data moved from RAM by trading idle CPU cycles per token. **Built specifically for single-batch (`batch = 1`) local CPU inference** — it **can and will reduce throughput under heavy multi-request batching**, where inference becomes compute-bound and weight reads are already amortized across requests.
 
-`trellis-llm` is an end-to-end **Zero-LUT Trellis Coded Quantization (TCQ)** stack built on top of `llama.cpp` (GGML) and inspired by **QTIP** (Tseng et al., NeurIPS 2024) and **Ungerboeck Trellis Coded Quantization** (1982). It introduces three custom GGUF weight formats — **`TRELLIS35`** (`3.625 bpw`, recommended), **`TRELLIS3`** (`3.125 bpw`), and **`TRELLIS2`** (`2.125 bpw`) — together with a paired Block-128 Hadamard activation format (`Q16_H128`), AVX2 zero-spill GEMV + `int8` `4×3` L1-tiled SGEMM kernels (including scattered-pointer MoE `mul_mat_id`), GPU Viterbi+GPTQ encoders (including a 39M params/sec fused Triton CUDA kernel for 35B+ MoE models), and a standalone CPU roofline probe (`trellis_advisor`).
+`trellis-llm` is an end-to-end **Zero-LUT Trellis Coded Quantization (TCQ)** stack built on top of `llama.cpp` (GGML) and inspired by **QTIP** (Tseng et al., NeurIPS 2024) and **Ungerboeck Trellis Coded Quantization** (1982). It introduces three custom GGUF weight formats — **`TRELLIS35`** (`3.625 bpw`, recommended), **`TRELLIS3`** (`3.125 bpw`), and **`TRELLIS2`** (`2.125 bpw`) — together with a paired Block-128 Hadamard activation format (`Q16_H128`), AVX2 and **AVX-512 BW+VL+VNNI** zero-spill GEMV + `int8` L1-tiled SGEMM kernels (`4×3` AVX2 / `4×6` `vpdpbusd` AVX-512, including scattered-pointer MoE `mul_mat_id`), GPU Viterbi+GPTQ encoders (including a 39M params/sec fused Triton CUDA kernel for 35B+ MoE models), and a standalone CPU roofline probe (`trellis_advisor`).
 
 ---
 
@@ -63,6 +63,18 @@ Encoded completely **data-free** (no Hessians, no imatrix) on a single RTX 2080 
   - **Better WikiText-2 perplexity** (`7.22 ± 0.42` vs `7.41 ± 0.44`),
   - **Nearly 2× higher IPC** (`1.08` vs `0.56`) and **25.4 pp lower memory stalls** (`38.6%` vs `64.0%`).
 
+### 3. DDR5 + AVX-512 VNNI Validation: `LFM3-1.7B` on AMD Ryzen 7 8845HS (8 cores, DDR5 `51.90 GB/s`, `-t 8 -fa 1`)
+
+Even on `51.9 GB/s` DDR5, Zen 4 (`6` dispatch slots/cycle) spends **`81.4%` of pipeline slots stalled on backend/memory (`84.7%` total idle, `0.91` IPC)** running `Q4_0`. Enabling our **AVX-512 BW+VL+VNNI** path (`2/4`-row ZMM `vpdpwssd` GEMV + `4×6` `vpdpbusd` SGEMM) puts `TRELLIS35` ahead of `Q4_0` and `Q4_K_M` on **both `pp128` and `tg128`** on DDR5 too:
+
+| Quantization (`LFM3-1.7B`, Zen 4 DDR5) | Size | `pp128` (tok/s) | `tg128` (tok/s) | Backend Stalls / Retiring | IPC (max 6.0) |
+|---|---:|---:|---:|---|---:|
+| `Q4_K_M` (AVX-512) | 1.02 GiB | 320.87 | 44.79 | ~81% / ~16% | 0.96 |
+| `Q4_0` (AVX-512) | 993.13 MiB | 323.79 | 44.22 | 81.4% / 15.3% | 0.91 |
+| **`TRELLIS35` (AVX-512 VNNI)** ★ | **840.71 MiB** | **328.21** *(was 260.8 AVX2, **+25.8%**)* | **49.01** (**+10.8%** vs `Q4_0`) | **57.4% / 39.8%** *(AVX2)* | **2.39** |
+| `Q2_K` (AVX-512) | 707.54 MiB | 262.42 | **60.61** | — | — |
+| **`TRELLIS2` (AVX-512 VNNI)** | **578.59 MiB** | **335.33** *(was 261.3 AVX2, **+28.4%**)* | **56.06** *(was 53.3 AVX2, **+26.8%** vs `Q4_0`)* | **58.9% / 38.5%** | **2.31** |
+
 ---
 
 ## Will Trellis Speed Up *Your* CPU? The Roofline Formula
@@ -81,7 +93,7 @@ Measured directly with [`tools/trellis_advisor.c`](tools/trellis_advisor.c):
 | System | CPU / RAM | B<sub>mem</sub> | C<sub>Q4_0</sub> (`bpw*`) | C<sub>T3-1D</sub> (`bpw*`) | C<sub>T2/T35-2D</sub> (`bpw*`) | Measured `LFM3-1.7B` `tg128` Verdict |
 |---|---|---:|---:|---:|---:|---|
 | **Desktop DDR4** | i7-9700KF (8t) / DDR4 | 37.53 GB/s | 231.7 Gw/s (`1.30`) | 83.8 Gw/s (`3.58`) | **117.0 Gw/s (`2.57`)** | **Memory-bound sweet spot!** `TRELLIS35` (`34.2`) & `TRELLIS2` (`40.1`) beat `Q4_0` (`31.3`) / `Q4_K_M` (`30.5`) / `Q2_K` (`37.8`). |
-| **Mini-PC DDR5** | Ryzen 7 8845HS (8t) / DDR5 | 51.90 GB/s | 83.5 Gw/s (`4.97`) | 55.8 Gw/s (`7.44`) | 89.9 Gw/s (`4.62`) | **Still 81% memory-stalled on `Q4_0`!** Real silicon: AVX2 `TRELLIS35` (`49.2 tok/s`) beats `Q4_0` (`44.2`, **+11.4%**) & `Q4_K_M` (`44.8`, **+9.9%**), cutting backend stalls `81.4% → 57.4%` (`IPC 0.91 → 2.39`). At 2-bit (`TRELLIS2`, `53.3`) and `pp128` (`260.8` vs `323.8`), AVX2-only hits its compute wall against Zen 4's AVX-512 `Q4_0`/`Q2_K` (`60.6`). |
+| **Mini-PC DDR5** | Ryzen 7 8845HS (8t) / DDR5 | 51.90 GB/s | 83.5 Gw/s (`4.97`) | 55.8 Gw/s (`7.44`) | 89.9 Gw/s (`4.62`) | **Still 81% memory-stalled on `Q4_0`!** With **AVX-512 VNNI**, `TRELLIS35` (`49.0` tg128, `328.2` pp128) beats BOTH `Q4_0` (`44.2` / `323.8`) and `Q4_K_M` (`44.8` / `320.9`), and `TRELLIS2` hits `56.1` tg128 & `335.3` pp128 (#1 fastest prefill!). |
 
 ---
 
@@ -95,7 +107,7 @@ gcc -O3 -march=native -fopenmp tools/trellis_advisor.c -lm -o trellis_advisor
 It measures your real multi-threaded memory bandwidth, L2-resident decode ceilings for `Q4_0`, `TRELLIS-1D`, and `TRELLIS-2D`, computes your exact $\text{bpw}^*$, and tells you whether Trellis will accelerate your machine.
 
 ### 2. Patch, Build & Verify `llama.cpp`
-The patch [`patches/llama-trellis.patch`](patches/llama-trellis.patch) applies cleanly on top of `llama.cpp` commit `372dc5c` (11 files, +1,528/-1 lines, zero compiler warnings).
+The patch [`patches/llama-trellis.patch`](patches/llama-trellis.patch) applies cleanly on top of `llama.cpp` commit `372dc5c` (11 files, +2,196/-1 lines, zero compiler warnings on both AVX2 and AVX-512 VNNI).
 ```bash
 git clone https://github.com/ggml-org/llama.cpp llama-trellis
 cd llama-trellis
@@ -104,9 +116,10 @@ git apply /path/to/trellis-llm/patches/llama-trellis.patch
 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 # Target the CLI binaries directly to avoid web-UI asset build steps
+# (On NixOS, prefix with NIX_ENFORCE_NO_NATIVE=0 so -march=native enables AVX2/AVX-512!)
 cmake --build build --target llama-bench llama-completion llama-perplexity -j $(nproc)
 
-# Verify bit-exactness across all 5 C unit tests (AVX2 Q16_H128, GEMV, 4x3 SGEMM, MoE SGEMM)
+# Verify bit-exactness across all 6 C unit tests (AVX2/AVX-512 Q16_H128, GEMV, SGEMM, MoE SGEMM)
 /path/to/trellis-llm/tests/run_tests.sh .
 ```
 
@@ -162,17 +175,16 @@ pip install -r requirements.txt
 ## Honest Pros & Cons
 
 ### Pros
-- **Strict Pareto win on both dense (`LFM3-1.7B`) and 35B MoE (`Qwen4-35B-A3B`) models on DDR4 CPUs (`TRELLIS35`):** Beats `Q4_0` across every metric on `LFM3-1.7B`, and beats Unsloth's imatrix `UD-Q4_K_M` on `Qwen4-35B-A3B` across every metric (`+36.8%` `tg128`, `+15.1%` `pp128`, `-6.18 GiB`, `7.22` vs `7.41` PPL) completely data-free.
-- **Zero lookup tables in memory:** The entire Gaussian codebook is 16 bytes permanently resident in a single YMM register (`VPSHUFB`), eliminating L1/L2 cache thrashing from LUT fetches.
-- **Fast prompt processing (`pp128`):** The `u = w + 96` unsigned-offset `int8` `vpmaddubsw` `4×3` L1-tiled SGEMM (plus scattered-pointer `mul_mat_id` for MoE) runs at `256–280 tok/s` on `LFM3-1.7B` and `74.96 tok/s` on `Qwen4-35B-A3B` — faster than `Q4_0`, `UD-Q3_K_XL`, and `UD-Q4_K_M`.
+- **Strict Pareto win on both DDR4 (AVX2) and DDR5 (AVX-512 VNNI) CPUs (`TRELLIS35`):** Beats `Q4_0` across every single metric (size, `pp128`, `tg128`, PPL) on `LFM3-1.7B` on both Coffee Lake DDR4 and Zen 4 DDR5, and beats Unsloth's imatrix `UD-Q4_K_M` on `Qwen4-35B-A3B` across every metric (`+36.8%` `tg128`, `+15.1%` `pp128`, `-6.18 GiB`, `7.22` vs `7.41` PPL) completely data-free.
+- **Zero lookup tables in memory:** The entire Gaussian codebook is 16 bytes permanently resident in a single YMM/ZMM register (`VPSHUFB`), eliminating L1/L2 cache thrashing from LUT fetches.
+- **Fast prompt processing (`pp128`):** The `u = w + 96` unsigned-offset `int8` L1-tiled SGEMM (`4×3` `vpmaddubsw` on AVX2; `4×6` `vpdpbusd` VNNI on AVX-512, plus scattered-pointer `mul_mat_id` for MoE) runs at `267–280 tok/s` (DDR4 AVX2) / `328–335 tok/s` (DDR5 AVX-512) on `LFM3-1.7B` and `74.96 tok/s` on `Qwen4-35B-A3B` — beating `Q4_0`, `Q4_K_M`, and `UD-Q4_K_M`.
 - **Scales cleanly to 35B+ MoE models:** The fused Triton CUDA `TRELLIS35` Viterbi kernel encodes 34.8B parameters (MoE + dense) in 16.3 minutes on an 8 GiB consumer GPU (RTX 2080 SUPER) using `< 1 GiB` host RAM.
-- **Hardware-aware predictability:** `trellis_advisor.c` tells you in 2 seconds whether your specific CPU/RAM ratio will benefit before you spend time quantizing a model.
-- **Self-contained C/AVX2 patch:** 11 files, ~1,528 lines, portable scalar fallbacks for all 3 formats, bit-exact verified against scalar dequantization (`rel_err < 1e-6`).
+- **Hardware-aware predictability:** `trellis_advisor.c` probes your CPU/RAM balance in 2 seconds.
+- **Self-contained C/SIMD patch:** 11 files, ~2,196 lines, with AVX-512 VNNI, AVX2, and portable scalar fallbacks for all 3 formats, bit-exact verified (`max_diff = 0.00e+00` / `rel_err < 1e-6`).
 
 ### Cons & Current Limitations
 - **Built for single-batch (`batch = 1`) local inference — NOT high-batch serving:** Because Trellis trades extra CPU decode cycles for smaller RAM reads, it **can and will reduce total throughput when batching multiple concurrent requests** (where weights are already amortized across the batch and compute, not DRAM bandwidth, is the bottleneck).
-- **Hardware dependent (bigger win on DDR4 than DDR5 with AVX2-only kernels):** On DDR4 (i7-9700KF), AVX2 `TRELLIS35` wins on both `tg128` and `pp128`, and `TRELLIS2` beats `Q2_K`. On DDR5 Zen 4 (Ryzen 7 8845HS, `51.9 GB/s`), AVX2 `TRELLIS35` still beats `Q4_0` by `+11.4%` (`49.2` vs `44.2 tok/s`) on `tg128`, but loses on `pp128` (`260.8` vs `323.8`) and 2-bit `tg128` (`53.3` vs `Q2_K`'s `60.6`) because upstream `llama.cpp` uses Zen 4 AVX-512 while our initial kernels are AVX2-only.
-- **x86-64 AVX2 primary fast path:** Non-AVX2 CPUs (ARM NEON, Apple Silicon, AVX-512) currently fall back to portable scalar C loops (correct, not fast).
+- **x86-64 AVX2 / AVX-512 VNNI primary fast paths:** ARM NEON / Apple Silicon currently fall back to portable scalar C loops (correct, not fast); ultra-high-bandwidth unified memory (e.g. Apple M-series Max/Ultra) is already compute-bound for Trellis.
 - **Offline GPU encoding cost:** Optimal Viterbi+GPTQ encoding requires a CUDA GPU (takes ~3–4 minutes for a 1.7B model, ~16 minutes for 33B MoE data-free). It is not yet integrated into `llama-quantize` for CPU-only one-command conversion.
 - **Dimension alignment constraint:** Weight rows must satisfy `K % 128 == 0` (`QK_TRELLIS = 128`). Non-aligned tensors (biases, norms, odd projections) stay in their original precision.
 - **Not lossless:** While `TRELLIS35` beats `Q4_0` on `LFM3-1.7B` and beats `UD-Q4_K_M` on `Qwen4-35B-A3B`, it still sits slightly behind `Q4_K_M` on `LFM3-1.7B` (`25.36` vs `23.73` WikiText-2 PPL) and `UD-Q3_K_XL` (`7.22` vs `7.01` on `Qwen4-35B-A3B`), and `TRELLIS2` (`2.125 bpw`) is too lossy (`53.2` PPL) for reliable daily use on small models.
@@ -202,8 +214,8 @@ trellis-llm/
 │   ├── build_trellis2_gguf.py             # TRELLIS2-2D (2.125 bpw) Hessian-GPTQ encoder (LFM3)
 │   └── lfm3_trellis_{eval,hessian}.py     # Hessian calibration & evaluation helpers
 ├── tests/
-│   ├── run_tests.sh                       # Builds and runs all 5 C bit-exactness unit tests
-│   └── test_t{3_v3,3_moe,2,35,35_moe}.c   # AVX2 Q16_H128, GEMV, 4x3 SGEMM, and MoE SGEMM tests
+│   ├── run_tests.sh                       # Builds and runs all 6 C bit-exactness unit tests
+│   └── test_{t3_v3,t3_moe,t2,t35,t35_moe,avx512_gemv}.c
 ├── tools/
 │   ├── trellis_advisor.c                  # Standalone CPU roofline & optimal-bpw* probe
 │   └── trellis_bench.c                    # Standalone AVX2 microbenchmark harness

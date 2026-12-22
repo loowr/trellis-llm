@@ -188,12 +188,12 @@ The orthonormal `FWHT_128` scales by `1 / sqrt(128)` (`0.08838834764831845f`).
 
 ### Modified Files in `llama.cpp` (`patches/llama-trellis.patch`)
 
-11 files total (+1,528 / -1 lines against `372dc5c`, commit `ac305a3` on branch `trellis-v1`):
+11 files total (+2,196 / -1 lines against `372dc5c`, commit `1fd104b` on branch `trellis-v1`):
 - `ggml/include/ggml.h` — adds enum values `44..47` (`TRELLIS3`, `Q16_H128`, `TRELLIS2`, `TRELLIS35`).
 - `ggml/src/ggml-common.h` — struct definitions (`block_trellis3`, `block_q16_h128`, `block_trellis2`, `block_trellis35`) + shared constants.
 - `ggml/src/ggml-quants.h`, `ggml/src/ggml-quants.c` — scalar `dequantize_row_*`, `quantize_row_q16_h128_ref`, Hadamard helpers.
 - `ggml/src/ggml.c` — `type_traits` table registration.
-- `ggml/src/ggml-cpu/quants.h`, `ggml/src/ggml-cpu/arch/x86/quants.c` — AVX2 `FWHT_128` activation quantizer, zero-spill GEMV kernels (plus portable scalar `#else` fallbacks for all 3 formats!), `u = w + 96` `4×3` L1-tiled `int8` SGEMM kernels, and scattered-pointer MoE `ggml_trellis3_sgemm_tile_ptrs` + `ggml_trellis35_sgemm_tile_ptrs`.
+- `ggml/src/ggml-cpu/quants.h`, `ggml/src/ggml-cpu/arch/x86/quants.c` — AVX2 `FWHT_128` activation quantizer, zero-spill AVX2 + **AVX-512 BW+VL+VNNI** GEMV kernels (`2`-row `TRELLIS35`, `4`-row `TRELLIS2`, `vpdpwssd`, plus portable scalar `#else` fallbacks for all 3 formats!), `u = w + 96` L1-tiled `int8` SGEMM kernels (`4×3` `vpmaddubsw` AVX2 / `4×6` `vpdpbusd` AVX-512 VNNI), and scattered-pointer MoE `ggml_trellis3_sgemm_tile_ptrs` + `ggml_trellis35_sgemm_tile_ptrs`.
 - `ggml/src/ggml-cpu/ggml-cpu.c` — `type_traits_cpu` wiring + `ggml_compute_forward_mul_mat` / `mul_mat_id` SGEMM dispatch.
 - `ggml/src/ggml-cpu/ops.cpp` — exhaustive `switch` entries for the 4 new types (zero `-Wswitch` warnings).
 - `src/llama-model-loader.cpp` — allow loading Trellis tensor types.
@@ -228,6 +228,6 @@ Run `./tests/run_tests.sh /path/to/llama-trellis` after building `llama-trellis`
    - Currently `output.weight` stays `Q8_0` (`0.54 GB/tok` = ~27% of remaining active decode traffic). Testing `--encode-output` would drop active bytes to `~1.65 GB/tok` (~`14+ tok/s`) if the PPL delta is acceptable.
 3. **Proper `LLAMA_FTYPE` enum + native `llama-quantize` support:**
    - Register `LLAMA_FTYPE_MOSTLY_TRELLIS35`, `TRELLIS3`, `TRELLIS2` so `llama-bench` reports accurate format names instead of inheriting `F16`/`Q8_0` from the source GGUF header.
-4. **AVX-512 & ARM NEON / Apple Silicon ports:**
-   - AVX-512 doubles throughput to 32 lanes per ZMM register (`_mm512_dpbusd_epi32` VNNI eliminates the `vpmaddubsw + vpmaddwd` pair completely!).
-   - ARM NEON (`vtbl` + `sdot`/`udot`) would bring `TRELLIS35` to Raspberry Pi / SBCs / Apple Silicon.
+4. **ARM NEON / Apple Silicon ports:**
+   - AVX-512 BW+VL+VNNI is now implemented (`+25.8%` `pp128` on `TRELLIS35` and `+28.4%` `pp128` / `+5.2%` `tg128` on `TRELLIS2` on Zen 4 DDR5).
+   - ARM NEON (`vtbl` + `sdot`/`udot`) would bring `TRELLIS35` to Raspberry Pi / SBCs / ARM servers.
