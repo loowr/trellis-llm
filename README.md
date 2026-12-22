@@ -78,7 +78,7 @@ $$\text{bpw}^* = \frac{8 \cdot B_{\text{mem}}}{C_{\text{decode}}}$$
 
 Measured directly with [`tools/trellis_advisor.c`](tools/trellis_advisor.c):
 
-| System | CPU / RAM | $B_{\text{mem}}$ | $C_{\text{Q4\_0}}$ (`bpw*`) | $C_{\text{T3-1D}}$ (`bpw*`) | $C_{\text{T2/T35-2D}}$ (`bpw*`) | Verdict |
+| System | CPU / RAM | B<sub>mem</sub> | C<sub>Q4_0</sub> (`bpw*`) | C<sub>T3-1D</sub> (`bpw*`) | C<sub>T2/T35-2D</sub> (`bpw*`) | Verdict |
 |---|---|---:|---:|---:|---:|---|
 | **Desktop DDR4** | i7-9700KF (8t) / DDR4 | 37.53 GB/s | 231.7 Gw/s (`1.30`) | 83.8 Gw/s (`3.58`) | **117.0 Gw/s (`2.57`)** | **Memory-bound sweet spot!** `TRELLIS35` (`3.625`) & `TRELLIS2` (`2.125`) beat `Q4_0`/`Q4_K_M`/`Q2_K`. |
 | **Mini-PC DDR5** | Ryzen 7 8845HS (8t) / DDR5 | 50.55 GB/s | 83.3 Gw/s (`4.86`) | 51.5 Gw/s (`7.85`) | 89.1 Gw/s (`4.54`) | **Compute-bound for Trellis** at 8 threads; standard `Q4_0`/`Q4_K_M` or iGPU/eGPU is better here. |
