@@ -1,8 +1,12 @@
-# `trellis-llm` — Compute-for-Bandwidth Trellis Quantization for CPU LLM Inference
+# `trellis-llm` — Compute-for-Bandwidth Trellis Quantization for Local CPU & iGPU LLM Inference
 
-> **What this is for (and what it isn't):** Reduces the amount of weight data moved from RAM by trading idle CPU cycles per token. **Built specifically for single-batch (`batch = 1`) local CPU inference** — it **can and will reduce throughput under heavy multi-request batching**, where inference becomes compute-bound and weight reads are already amortized across requests.
+> **What this is for (and what it isn't):** Reduces the amount of weight data moved from RAM by trading idle CPU or integrated-GPU compute cycles per token. **Built specifically for single-batch (`batch = 1`) local inference on DDR4/DDR5 CPUs and UMA iGPUs** — it **can and will reduce throughput under heavy multi-request batching** (or on high-bandwidth GDDR6 dGPUs), where inference becomes compute-bound and weight reads are already amortized across requests.
 
-`trellis-llm` is an end-to-end **Zero-LUT Trellis Coded Quantization (TCQ)** stack built on top of `llama.cpp` (GGML) and inspired by **QTIP** (Tseng et al., NeurIPS 2024) and **Ungerboeck Trellis Coded Quantization** (1982). It introduces three custom GGUF weight formats — **`TRELLIS35`** (`3.625 bpw`, recommended), **`TRELLIS3`** (`3.125 bpw`), and **`TRELLIS2`** (`2.125 bpw`) — together with a paired Block-128 Hadamard activation format (`Q16_H128`), AVX2 and **AVX-512 BW+VL+VNNI** zero-spill GEMV + `int8` L1-tiled SGEMM kernels (`4×3` AVX2 / `4×6` `vpdpbusd` AVX-512, including scattered-pointer MoE `mul_mat_id`), GPU Viterbi+GPTQ encoders (including a 39M params/sec fused Triton CUDA kernel for 35B+ MoE models), and a standalone CPU roofline probe (`trellis_advisor`).
+`trellis-llm` is an end-to-end **Zero-LUT Trellis Coded Quantization (TCQ)** stack built on top of `llama.cpp` (GGML) and inspired by **QTIP** (Tseng et al., NeurIPS 2024) and **Ungerboeck Trellis Coded Quantization** (1982). It introduces three custom GGUF weight formats — **`TRELLIS35`** (`3.625 bpw`, recommended), **`TRELLIS3`** (`3.125 bpw`), and **`TRELLIS2`** (`2.125 bpw`) — together with:
+- Paired Block-128 Hadamard activation format (`Q16_H128`), AVX2 and **AVX-512 BW+VL+VNNI** zero-spill GEMV + `int8` L1-tiled SGEMM kernels (`4×3` AVX2 / `4×6` `vpdpbusd` AVX-512, including scattered-pointer MoE `mul_mat_id`),
+- Native **`ggml-vulkan` GPU backend** (AMD Radeon iGPUs, Intel Iris Xe / Arc, NVIDIA GPUs) with persistent pinned-LDS state LUTs, random-access 2-chunk K-parallelism, MoE `MUL_MAT_ID`, and Matrix Core (`KHR_coopmat` / `NV_coopmat2`) prefill,
+- GPU Viterbi+GPTQ encoders (including a 39M params/sec fused Triton CUDA kernel for 35B+ MoE models), and
+- A standalone CPU roofline probe (`trellis_advisor`).
 
 ---
 
@@ -75,9 +79,32 @@ Even on `51.9 GB/s` DDR5, Zen 4 (`6` dispatch slots/cycle) spends **`81.4%` of p
 | `Q2_K` (AVX-512) | 707.54 MiB | 262.42 | **60.61** | — | — |
 | **`TRELLIS2` (AVX-512 VNNI)** | **578.59 MiB** | **335.33** *(was 261.3 AVX2, **+28.4%**)* | **56.06** *(was 53.3 AVX2, **+26.8%** vs `Q4_0`)* | **58.9% / 38.5%** | **2.31** |
 
+### 4. Native Vulkan iGPU & GPU Acceleration (`-DGGML_VULKAN=ON`)
+
+Integrated GPUs share the exact same DDR4/DDR5 memory wall as CPUs — but pack 3–10× more compute. Offloading Trellis to an iGPU via our native `ggml-vulkan` shaders unlocks the full DDR5 bandwidth advantage on both dense and 35B MoE models:
+
+#### `LFM3-1.7B` on AMD Radeon 780M iGPU (RDNA 3, UMA DDR5, `-ngl 99 -fa 1`)
+| Quantization | Size | `tg128` (tok/s) | vs `Q4_0` | vs `Q4_K_M` | `pp128` (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| `Q4_K_M` | 1.02 GiB | 63.62 | `-3.7%` | baseline | 1,104.7 |
+| `Q4_0` | 993.13 MiB | 66.05 | baseline | `+3.8%` | 1,315.8 |
+| **`TRELLIS35`** ★ | **840.71 MiB** (`-152 MiB`) | **67.81** | **`+2.7%`** | **`+6.6%`** | **734.6–753.1** |
+| **`TRELLIS2`** | **578.59 MiB** (`-415 MiB`) | **81.69** | **`+23.7%`** | **`+28.4%`** | **757.3–775.5** |
+
+#### `Qwen4-35B-A3B-TRELLIS35` (`26.58 GiB` MoE) on a 32 GiB Mini-PC (`loowr-nix`)
+Unsloth's `UD-Q4_K_M` (~33–34 GiB) doesn't fit in 32 GiB RAM. `TRELLIS35` fits completely and offloads all layers (`-ngl 99`) to the Radeon 780M iGPU (verified token-for-token identical to CPU):
+- **Ryzen 7 8845HS CPU (8c AVX-512):** `14.51 tok/s` `tg64`, `38.69 tok/s` `pp128`
+- **AMD Radeon 780M iGPU (`Vulkan`):** **`23.13 tok/s` `tg64`** (**`1.59×` faster**), **`102.25 tok/s` `pp128`** (**`2.64×` faster**)
+
+#### Other Tested GPUs (`LFM3-1.7B`, `-ngl 99 -fa 1`)
+| GPU | Memory / TDP | `Q4_0` `tg128` / `pp128` | `Q4_K_M` `tg128` / `pp128` | `TRELLIS35` `tg128` / `pp128` | `TRELLIS2` `tg128` / `pp128` | Takeaway |
+|---|---|---:|---:|---:|---:|---|
+| **Intel Iris Xe** (i5-1135G7) | DDR4 UMA / 15W | `18.46` / `491.0` | `15.78` / `283.0` | **`15.37`** / `107.0` *(CPU was `13.75`!)* | **`17.80`** / `107.2` (**`+12.8%`** vs `Q4_K_M`) | iGPU lifts `TRELLIS35` `+11.8%` over the 4c 15W CPU & beats `Q4_K_M` with `TRELLIS2`; throttles under 15W package limit. |
+| **RTX 2080 SUPER** (Turing) | 496 GB/s GDDR6 / 250W | `219.1` / `5,744` | `222.1` / `6,274` | `146.9` / **`3,334`** | `158.8` / **`3,838`** | Roofline confirmation: on 496 GB/s GDDR6, standard `Q4` isn't as bandwidth-starved as DDR4/DDR5 UMA. |
+
 ---
 
-## Will Trellis Speed Up *Your* CPU? The Roofline Formula
+## Will Trellis Speed Up *Your* Hardware? The Roofline Formula
 
 Not every CPU benefits equally. Token generation hits a hard roofline between your RAM bandwidth $B_{\text{mem}}$ (GB/s) and the decoder's in-cache compute rate $C_{\text{decode}}$ (Gweights/s):
 
@@ -107,14 +134,18 @@ gcc -O3 -march=native -fopenmp tools/trellis_advisor.c -lm -o trellis_advisor
 It measures your real multi-threaded memory bandwidth, L2-resident decode ceilings for `Q4_0`, `TRELLIS-1D`, and `TRELLIS-2D`, computes your exact $\text{bpw}^*$, and tells you whether Trellis will accelerate your machine.
 
 ### 2. Patch, Build & Verify `llama.cpp`
-The patch [`patches/llama-trellis.patch`](patches/llama-trellis.patch) applies cleanly on top of `llama.cpp` commit `372dc5c` (11 files, +2,196/-1 lines, zero compiler warnings on both AVX2 and AVX-512 VNNI).
+The patch [`patches/llama-trellis.patch`](patches/llama-trellis.patch) applies cleanly on top of `llama.cpp` commit `372dc5c` (17 files: CPU AVX2/AVX-512 VNNI + scalar fallbacks + native `ggml-vulkan` backend, zero compiler warnings).
 ```bash
 git clone https://github.com/ggml-org/llama.cpp llama-trellis
 cd llama-trellis
 git checkout 372dc5c
 git apply /path/to/trellis-llm/patches/llama-trellis.patch
 
+# CPU-only build (AVX2 / AVX-512 VNNI):
 cmake -B build -DCMAKE_BUILD_TYPE=Release
+# Or add -DGGML_VULKAN=ON for AMD Radeon / Intel Iris Xe / NVIDIA Vulkan acceleration:
+# cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON
+
 # Target the CLI binaries directly to avoid web-UI asset build steps
 # (On NixOS, prefix with NIX_ENFORCE_NO_NATIVE=0 so -march=native enables AVX2/AVX-512!)
 cmake --build build --target llama-bench llama-completion llama-perplexity -j $(nproc)
@@ -180,7 +211,8 @@ pip install -r requirements.txt
 - **Fast prompt processing (`pp128`):** The `u = w + 96` unsigned-offset `int8` L1-tiled SGEMM (`4×3` `vpmaddubsw` on AVX2; `4×6` `vpdpbusd` VNNI on AVX-512, plus scattered-pointer `mul_mat_id` for MoE) runs at `267–280 tok/s` (DDR4 AVX2) / `328–335 tok/s` (DDR5 AVX-512) on `LFM3-1.7B` and `74.96 tok/s` on `Qwen4-35B-A3B` — beating `Q4_0`, `Q4_K_M`, and `UD-Q4_K_M`.
 - **Scales cleanly to 35B+ MoE models:** The fused Triton CUDA `TRELLIS35` Viterbi kernel encodes 34.8B parameters (MoE + dense) in 16.3 minutes on an 8 GiB consumer GPU (RTX 2080 SUPER) using `< 1 GiB` host RAM.
 - **Hardware-aware predictability:** `trellis_advisor.c` probes your CPU/RAM balance in 2 seconds.
-- **Self-contained C/SIMD patch:** 11 files, ~2,196 lines, with AVX-512 VNNI, AVX2, and portable scalar fallbacks for all 3 formats, bit-exact verified (`max_diff = 0.00e+00` / `rel_err < 1e-6`).
+- **Native Vulkan iGPU & GPU backend (`-DGGML_VULKAN=ON`):** Works out of the box on AMD Radeon iGPUs (`67.81` / `81.69 tok/s` on 780M, `23.13 tok/s` on 35B MoE), Intel Iris Xe (Mesa ANV), and NVIDIA GPUs — using persistent pinned 16 KB LDS LUTs, random-access 2-chunk K-parallelism, and Matrix Core (`KHR_coopmat` / `NV_coopmat2`) prefill.
+- **Self-contained C/SIMD + GLSL patch:** 17 files with AVX-512 VNNI, AVX2, portable scalar fallbacks, and Vulkan compute shaders for all 3 formats, bit-exact verified (`max_diff = 0.00e+00` / token-for-token exact across AMD RADV, Intel ANV, and NVIDIA).
 
 ### Cons & Current Limitations
 - **Built for single-batch (`batch = 1`) local inference — NOT high-batch serving:** Because Trellis trades extra CPU decode cycles for smaller RAM reads, it **can and will reduce total throughput when batching multiple concurrent requests** (where weights are already amortized across the batch and compute, not DRAM bandwidth, is the bottleneck).

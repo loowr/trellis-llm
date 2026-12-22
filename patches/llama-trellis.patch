@@ -2314,6 +2314,1245 @@ index ca36d13..070eb66 100644
  GGML_API void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q5_0(const block_q5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 5b30f02..2783edb 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -953,6 +953,21 @@ struct vk_device_struct {
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+     vk_pipeline pipeline_cumsum_multipass2_f32;
+     vk_pipeline pipeline_argmax_f32;
++    vk_buffer trellis_lut_buf = nullptr;
++    vk_pipeline pipeline_trellis_fwht128;
++    vk_pipeline pipeline_trellis_fwht128_f16;
++    vk_pipeline pipeline_mul_mat_trellis35_bm1;
++    vk_pipeline pipeline_mul_mat_trellis35_bm8;
++    vk_pipeline pipeline_mul_mat_id_trellis35;
++    vk_pipeline pipeline_dequant_trellis35_f16;
++    vk_pipeline pipeline_mul_mat_trellis2_bm1;
++    vk_pipeline pipeline_mul_mat_trellis2_bm8;
++    vk_pipeline pipeline_mul_mat_id_trellis2;
++    vk_pipeline pipeline_dequant_trellis2_f16;
++    vk_pipeline pipeline_mul_mat_trellis3_bm1;
++    vk_pipeline pipeline_mul_mat_trellis3_bm8;
++    vk_pipeline pipeline_mul_mat_id_trellis3;
++    vk_pipeline pipeline_dequant_trellis3_f16;
+     vk_pipeline pipeline_count_equal_i32;
+     vk_pipeline pipeline_dsv4_hc_comb_f32;
+     vk_pipeline pipeline_dsv4_hc_pre_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 8347cd1..1bc355e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3583,6 +3583,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
++    if (device->fp16 && device->subgroup_shuffle) {
++        const bool use_shuf = (device->vendor_id != VK_VENDOR_ID_INTEL) && (device->subgroup_size >= 32u);
++        ggml_vk_create_pipeline(device, device->pipeline_trellis_fwht128,       "trellis_fwht128",       trellis_fwht128_len,       trellis_fwht128_data,       "main", 2,  9 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_trellis_fwht128_f16,   "trellis_fwht128_f16",   trellis_fwht128_f16_len,   trellis_fwht128_f16_data,   "main", 2,  9 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis35_bm1, "mul_mat_trellis35_bm1", use_shuf ? mul_mat_trellis35_bm1_len : mul_mat_trellis35_bm1_shmem_len, use_shuf ? mul_mat_trellis35_bm1_data : mul_mat_trellis35_bm1_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis35_bm8, "mul_mat_trellis35_bm8", use_shuf ? mul_mat_trellis35_bm8_len : mul_mat_trellis35_bm8_shmem_len, use_shuf ? mul_mat_trellis35_bm8_data : mul_mat_trellis35_bm8_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_trellis35,  "mul_mat_id_trellis35",  use_shuf ? mul_mat_id_trellis35_len  : mul_mat_id_trellis35_shmem_len,  use_shuf ? mul_mat_id_trellis35_data  : mul_mat_id_trellis35_shmem_data,  "main", 5, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_trellis35_f16, "dequant_trellis35_f16", dequant_trellis35_f16_len, dequant_trellis35_f16_data, "main", 3,  8 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis2_bm1,  "mul_mat_trellis2_bm1",  use_shuf ? mul_mat_trellis2_bm1_len  : mul_mat_trellis2_bm1_shmem_len,  use_shuf ? mul_mat_trellis2_bm1_data  : mul_mat_trellis2_bm1_shmem_data,  "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis2_bm8,  "mul_mat_trellis2_bm8",  use_shuf ? mul_mat_trellis2_bm8_len  : mul_mat_trellis2_bm8_shmem_len,  use_shuf ? mul_mat_trellis2_bm8_data  : mul_mat_trellis2_bm8_shmem_data,  "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_trellis2,   "mul_mat_id_trellis2",   use_shuf ? mul_mat_id_trellis2_len   : mul_mat_id_trellis2_shmem_len,   use_shuf ? mul_mat_id_trellis2_data   : mul_mat_id_trellis2_shmem_data,   "main", 5, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_trellis2_f16,  "dequant_trellis2_f16",  dequant_trellis2_f16_len,  dequant_trellis2_f16_data,  "main", 3,  8 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis3_bm1,  "mul_mat_trellis3_bm1",  use_shuf ? mul_mat_trellis3_bm1_len  : mul_mat_trellis3_bm1_shmem_len,  use_shuf ? mul_mat_trellis3_bm1_data  : mul_mat_trellis3_bm1_shmem_data,  "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis3_bm8,  "mul_mat_trellis3_bm8",  use_shuf ? mul_mat_trellis3_bm8_len  : mul_mat_trellis3_bm8_shmem_len,  use_shuf ? mul_mat_trellis3_bm8_data  : mul_mat_trellis3_bm8_shmem_data,  "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_trellis3,   "mul_mat_id_trellis3",   use_shuf ? mul_mat_id_trellis3_len   : mul_mat_id_trellis3_shmem_len,   use_shuf ? mul_mat_id_trellis3_data   : mul_mat_id_trellis3_shmem_data,   "main", 5, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_trellis3_f16,  "dequant_trellis3_f16",  dequant_trellis3_f16_len,  dequant_trellis3_f16_data,  "main", 3,  8 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++    }
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+@@ -7413,11 +7430,355 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+ }
+ 
++
++struct vk_trellis_fwht_pc {
++    uint32_t K, ne11, ne12, ne13, nb11, nb12, nb13, b_offset, padded_rows;
++};
++
++struct vk_trellis_mm_pc {
++    uint32_t K, M, N, nb;
++    uint32_t a_offset, d_offset;
++    uint32_t ne02, ne11, ne12, r2, r3;
++    uint32_t a_nb1_u16, a_nb2_u16, a_nb3_u16;
++    uint32_t d_nb1, d_nb2, d_nb3;
++    uint32_t ids_offset, ids_nb1;
++};
++
++struct vk_trellis_deq_pc {
++    uint32_t K, M, nb, a_offset;
++    uint32_t ne02, a_nb1_u16, a_nb2_u16, a_nb3_u16;
++};
++
++static inline bool ggml_vk_is_trellis_type(ggml_type t) {
++    return t == GGML_TYPE_TRELLIS35 || t == GGML_TYPE_TRELLIS2 || t == GGML_TYPE_TRELLIS3;
++}
++
++static inline uint32_t ggml_vk_trellis_persist_gx(const vk_device & device, uint32_t num_tiles) {
++    if (device->uma) {
++        if (num_tiles <= 64u) return num_tiles;
++        if (num_tiles % 48u == 0u) return 48u;
++        if (num_tiles % 64u == 0u) return 64u;
++        return 48u;
++    }
++    if (num_tiles <= 144u) return num_tiles;
++    if (num_tiles % 128u == 0u) return 128u;
++    if (num_tiles % 144u == 0u) return 144u;
++    return 144u;
++}
++
++static vk_subbuffer ggml_vk_get_trellis_lut(vk_device & device, ggml_type t) {
++    if (device->trellis_lut_buf == nullptr) {
++        static const float GAUSS_Q16[16] = {
++            -47.0f, -33.0f, -25.0f, -19.0f, -14.0f, -10.0f, -6.0f, -2.0f,
++              2.0f,   6.0f,  10.0f,  14.0f,  19.0f,  25.0f, 33.0f, 47.0f
++        };
++        std::vector<ggml_fp16_t> lut(4096 * 2 + 1024);
++        for (uint32_t i = 0; i < 4096; ++i) {
++            uint32_t h = (i * 0x9E37u) & 0xFFFFu;
++            h ^= (h >> 7u);
++            const float wa = GAUSS_Q16[h & 15u] + GAUSS_Q16[(h >> 8u) & 15u];
++            const float wb = GAUSS_Q16[(h >> 4u) & 15u] + GAUSS_Q16[(h >> 12u) & 15u];
++            lut[2 * i + 0] = ggml_fp32_to_fp16(wa);
++            lut[2 * i + 1] = ggml_fp32_to_fp16(wb);
++        }
++        for (uint32_t i = 0; i < 1024; ++i) {
++            uint32_t h = (i * 0x9E37u) & 0xFFFFu;
++            h ^= (h >> 7u);
++            const float w = GAUSS_Q16[h & 15u] + GAUSS_Q16[(h >> 8u) & 15u];
++            lut[4096 * 2 + i] = ggml_fp32_to_fp16(w);
++        }
++        device->trellis_lut_buf = ggml_vk_create_buffer_device(device, lut.size() * sizeof(ggml_fp16_t));
++        ggml_vk_buffer_write(device->trellis_lut_buf, 0, lut.data(), lut.size() * sizeof(ggml_fp16_t));
++    }
++    if (t == GGML_TYPE_TRELLIS3) {
++        return vk_subbuffer{ device->trellis_lut_buf, 16384, 2048 };
++    }
++    return vk_subbuffer{ device->trellis_lut_buf, 0, 16384 };
++}
++
++static size_t ggml_vk_trellis_misalign_bytes(const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, const vk_subbuffer & sub) {
++    size_t raw_offset = 0;
++    if (ctx->device->uma) {
++        vk_buffer tmp = nullptr;
++        ggml_vk_host_get(ctx->device, tensor->data, tmp, raw_offset);
++        if (tmp) {
++            return raw_offset - sub.offset;
++        }
++    }
++    raw_offset = vk_tensor_offset(tensor) + tensor->view_offs;
++    return raw_offset - sub.offset;
++}
++
++static void ggml_vk_mul_mat_trellis(ggml_backend_vk_context * ctx, vk_context & subctx,
++                                    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const uint32_t K    = (uint32_t)src0->ne[0];
++    const uint32_t M    = (uint32_t)src0->ne[1];
++    const uint32_t N    = (uint32_t)src1->ne[1];
++    const uint32_t ne02 = (uint32_t)src0->ne[2];
++    const uint32_t ne03 = (uint32_t)src0->ne[3];
++    const uint32_t ne12 = (uint32_t)src1->ne[2];
++    const uint32_t ne13 = (uint32_t)src1->ne[3];
++    const uint32_t nb   = K / 128u;
++    const uint32_t total_b_rows = N * ne12 * ne13;
++    vk_subbuffer d_Lut = ggml_vk_get_trellis_lut(ctx->device, src0->type);
++
++    // Matrix-Core / coopmat F16xF16 fast path for prefill (N >= 16, 2D matrices)
++    if (N >= 16u && ne12 == 1u && ne13 == 1u && ne02 == 1u && ne03 == 1u) {
++        const std::vector<vk_matmul_pipeline_pair> * mmp_map =
++            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F16, GGML_TYPE_F16, ggml_prec_get_acc(dst));
++        if (mmp_map != nullptr) {
++            const uint32_t kpad = ggml_vk_align_size(K, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, M, N, false));
++            const bool aligned  = (K == kpad && M > 8u && N > 8u);
++            vk_pipeline mm_pipe = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, M, N, aligned, false);
++            const uint32_t padded_n = ROUNDUP_POW2(N, mm_pipe->wg_denoms[1]);
++            const uint64_t x_sz = (uint64_t)M * K * sizeof(ggml_fp16_t);
++            const uint64_t y_sz = (uint64_t)padded_n * K * sizeof(ggml_fp16_t);
++            const uint64_t d_sz = sizeof(float) * ggml_nelements(dst);
++            const uint32_t split_k = ggml_vk_guess_split_k(ctx, M, N, K, false, mm_pipe);
++            const uint64_t split_k_sz = split_k > 1 ? d_sz * split_k : 0;
++            const uint64_t max_rng = ctx->device->properties.limits.maxStorageBufferRange;
++
++            if (x_sz <= max_rng && y_sz <= max_rng && split_k_sz <= max_rng) {
++                vk_pipeline p_fwht = ctx->device->pipeline_trellis_fwht128_f16;
++                vk_pipeline p_deq  = (src0->type == GGML_TYPE_TRELLIS35) ? ctx->device->pipeline_dequant_trellis35_f16
++                                   : (src0->type == GGML_TYPE_TRELLIS2)  ? ctx->device->pipeline_dequant_trellis2_f16
++                                                                         : ctx->device->pipeline_dequant_trellis3_f16;
++                if (ctx->prealloc_size_x < x_sz) {
++                    ctx->prealloc_size_x = x_sz;
++                    ggml_vk_preallocate_buffers(ctx, subctx);
++                }
++                if (ctx->prealloc_size_y < y_sz) {
++                    ctx->prealloc_size_y = y_sz;
++                    ggml_vk_preallocate_buffers(ctx, subctx);
++                }
++                if (split_k > 1 && ctx->prealloc_size_split_k < split_k_sz) {
++                    ctx->prealloc_size_split_k = split_k_sz;
++                    ggml_vk_preallocate_buffers(ctx, subctx);
++                }
++                ggml_pipeline_request_descriptor_sets(ctx, p_deq, 1);
++                ggml_pipeline_request_descriptor_sets(ctx, p_fwht, 1);
++                if (split_k > 1) {
++                    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_matmul_split_k_reduce, 1);
++                }
++
++                vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, src0, true);
++                vk_subbuffer d_B = ggml_vk_tensor_subbuffer(ctx, src1, true);
++                const uint32_t a_off = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, src0, d_A) / 2u);
++                const uint32_t b_off = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, src1, d_B) / 4u);
++
++                const bool y_padded_flag = (padded_n != N);
++                const bool need_fwht = (ctx->prealloc_y_last_pipeline_used != p_fwht.get() ||
++                                        ctx->prealloc_y_last_tensor_used != src1 ||
++                                        ctx->prealloc_y_last_k_padded != y_padded_flag);
++
++                if (ctx->prealloc_x_need_sync || (need_fwht && ctx->prealloc_y_need_sync)) {
++                    ggml_vk_sync_buffers(ctx, subctx);
++                }
++
++                vk_trellis_deq_pc pc_deq = {
++                    K, M, nb, a_off, ne02,
++                    (uint32_t)(src0->nb[1] / 2u),
++                    (uint32_t)(src0->nb[2] / 2u),
++                    (uint32_t)(src0->nb[3] / 2u)
++                };
++                const uint32_t deq_tiles = (M + 15u) / 16u;
++                const uint32_t deq_gx = ggml_vk_trellis_persist_gx(ctx->device, deq_tiles);
++                ggml_vk_dispatch_pipeline(ctx, subctx, p_deq, { d_A, vk_subbuffer{ ctx->prealloc_x, 0, x_sz }, d_Lut }, pc_deq, { deq_gx, 1u, 1u });
++
++                if (need_fwht) {
++                    vk_trellis_fwht_pc pc_fwht = {
++                        K, N, 1u, 1u,
++                        (uint32_t)(src1->nb[1] / sizeof(float)),
++                        (uint32_t)(src1->nb[2] / sizeof(float)),
++                        (uint32_t)(src1->nb[3] / sizeof(float)),
++                        b_off, padded_n
++                    };
++                    ggml_vk_dispatch_pipeline(ctx, subctx, p_fwht, { d_B, vk_subbuffer{ ctx->prealloc_y, 0, y_sz } }, pc_fwht, { nb, padded_n, 1u });
++                    ctx->prealloc_y_last_pipeline_used = p_fwht.get();
++                    ctx->prealloc_y_last_tensor_used = src1;
++                    ctx->prealloc_y_last_k_padded = y_padded_flag;
++                }
++
++                ggml_vk_sync_buffers(ctx, subctx);
++
++                ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
++                vk_buffer d_D_buf = dst_buf_ctx->dev_buffer;
++                uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
++                const uint32_t stride_d = (uint32_t)(dst->nb[1] / ggml_type_size(dst->type));
++                const uint32_t stride_batch_d = stride_d * (uint32_t)dst->ne[1];
++
++                ggml_vk_matmul(
++                    ctx, subctx, mm_pipe,
++                    { ctx->prealloc_x, 0, x_sz }, { ctx->prealloc_y, 0, y_sz },
++                    ggml_vk_subbuffer(ctx, d_D_buf, d_buf_offset),
++                    { ctx->prealloc_split_k, 0, split_k_sz },
++                    M, N, K,
++                    K, K, stride_d, M * K, N * K, stride_batch_d,
++                    split_k, 1u, 1u, 1u, 1u, 1u, padded_n,
++                    (uint64_t)K * sizeof(ggml_fp16_t), (uint64_t)dst->nb[1]
++                );
++                ctx->prealloc_x_need_sync = true;
++                ctx->prealloc_y_need_sync = true;
++                return;
++            }
++        }
++    }
++
++    // GEMV (N=1) and small-batch (N=2..15 or batched 3D/4D) path
++    const uint64_t y_sz = (uint64_t)total_b_rows * K * sizeof(float);
++    const bool use_bm8 = (N >= 2u);
++    vk_pipeline p_fwht = ctx->device->pipeline_trellis_fwht128;
++    vk_pipeline p_mm   = nullptr;
++    if (src0->type == GGML_TYPE_TRELLIS35) {
++        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis35_bm8 : ctx->device->pipeline_mul_mat_trellis35_bm1;
++    } else if (src0->type == GGML_TYPE_TRELLIS2) {
++        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis2_bm8 : ctx->device->pipeline_mul_mat_trellis2_bm1;
++    } else {
++        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis3_bm8 : ctx->device->pipeline_mul_mat_trellis3_bm1;
++    }
++
++    if (ctx->prealloc_size_y < y_sz) {
++        ctx->prealloc_size_y = y_sz;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++    ggml_pipeline_request_descriptor_sets(ctx, p_fwht, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, p_mm, 1);
++
++    vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, src0, true);
++    vk_subbuffer d_B = ggml_vk_tensor_subbuffer(ctx, src1, true);
++    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, dst,  true);
++    vk_subbuffer d_Y = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
++
++    const uint32_t a_off = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, src0, d_A) / 2u);
++    const uint32_t b_off = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, src1, d_B) / 4u);
++    const uint32_t d_off = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, dst,  d_D) / 4u);
++
++    if (ctx->prealloc_y_last_pipeline_used != p_fwht.get() ||
++        ctx->prealloc_y_last_tensor_used != src1 ||
++        ctx->prealloc_y_last_k_padded) {
++        if (ctx->prealloc_y_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        vk_trellis_fwht_pc pc_fwht = {
++            K, N, ne12, ne13,
++            (uint32_t)(src1->nb[1] / sizeof(float)),
++            (uint32_t)(src1->nb[2] / sizeof(float)),
++            (uint32_t)(src1->nb[3] / sizeof(float)),
++            b_off, total_b_rows
++        };
++        ggml_vk_dispatch_pipeline(ctx, subctx, p_fwht, { d_B, d_Y }, pc_fwht, { nb, total_b_rows, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++        ctx->prealloc_y_last_pipeline_used = p_fwht.get();
++        ctx->prealloc_y_last_tensor_used = src1;
++        ctx->prealloc_y_last_k_padded = false;
++    }
++
++    vk_trellis_mm_pc pc_mm = {
++        K, M, N, nb,
++        a_off, d_off,
++        ne02, N, ne12, ne12 / ne02, ne13 / ne03,
++        (uint32_t)(src0->nb[1] / 2u),
++        (uint32_t)(src0->nb[2] / 2u),
++        (uint32_t)(src0->nb[3] / 2u),
++        (uint32_t)(dst->nb[1] / sizeof(float)),
++        (uint32_t)(dst->nb[2] / sizeof(float)),
++        (uint32_t)(dst->nb[3] / sizeof(float)),
++        0u, 0u
++    };
++    const uint32_t rows_per_wg = use_bm8 ? 8u : 16u;
++    const uint32_t num_m_tiles = (M + rows_per_wg - 1u) / rows_per_wg;
++    const uint32_t gx = ggml_vk_trellis_persist_gx(ctx->device, num_m_tiles);
++    const uint32_t gy = use_bm8 ? ((N + 7u) / 8u) : N;
++    const uint32_t gz = ne12 * ne13;
++    ggml_vk_dispatch_pipeline(ctx, subctx, p_mm, { d_A, d_Y, d_D, d_Lut }, pc_mm, { gx, gy, gz });
++    ctx->prealloc_y_need_sync = true;
++}
++
++static void ggml_vk_mul_mat_id_trellis(ggml_backend_vk_context * ctx, vk_context & subctx,
++                                       const ggml_tensor * src0, const ggml_tensor * src1,
++                                       const ggml_tensor * src2, ggml_tensor * dst) {
++    const uint32_t K    = (uint32_t)src0->ne[0];
++    const uint32_t M    = (uint32_t)src0->ne[1];
++    const uint32_t ne02 = (uint32_t)src0->ne[2];
++    const uint32_t ne11 = (uint32_t)src1->ne[1];
++    const uint32_t ne12 = (uint32_t)src1->ne[2];
++    const uint32_t n_exp_used = (uint32_t)src2->ne[0];
++    const uint32_t nb   = K / 128u;
++    const uint32_t total_b_rows = ne11 * ne12;
++    const uint64_t y_sz = (uint64_t)total_b_rows * K * sizeof(float);
++    vk_subbuffer d_Lut = ggml_vk_get_trellis_lut(ctx->device, src0->type);
++
++    vk_pipeline p_fwht = ctx->device->pipeline_trellis_fwht128;
++    vk_pipeline p_mm   = (src0->type == GGML_TYPE_TRELLIS35) ? ctx->device->pipeline_mul_mat_id_trellis35
++                       : (src0->type == GGML_TYPE_TRELLIS2)  ? ctx->device->pipeline_mul_mat_id_trellis2
++                                                             : ctx->device->pipeline_mul_mat_id_trellis3;
++
++    if (ctx->prealloc_size_y < y_sz) {
++        ctx->prealloc_size_y = y_sz;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++    ggml_pipeline_request_descriptor_sets(ctx, p_fwht, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, p_mm, 1);
++
++    vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, src0, true);
++    vk_subbuffer d_B = ggml_vk_tensor_subbuffer(ctx, src1, true);
++    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, dst,  true);
++    vk_subbuffer d_I = ggml_vk_tensor_subbuffer(ctx, src2, true);
++    vk_subbuffer d_Y = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
++
++    const uint32_t a_off   = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, src0, d_A) / 2u);
++    const uint32_t b_off   = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, src1, d_B) / 4u);
++    const uint32_t d_off   = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, dst,  d_D) / 4u);
++    const uint32_t ids_off = (uint32_t)(ggml_vk_trellis_misalign_bytes(ctx, src2, d_I) / 4u);
++
++    if (ctx->prealloc_y_last_pipeline_used != p_fwht.get() ||
++        ctx->prealloc_y_last_tensor_used != src1 ||
++        ctx->prealloc_y_last_k_padded) {
++        if (ctx->prealloc_y_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        vk_trellis_fwht_pc pc_fwht = {
++            K, ne11, ne12, 1u,
++            (uint32_t)(src1->nb[1] / sizeof(float)),
++            (uint32_t)(src1->nb[2] / sizeof(float)),
++            (uint32_t)(src1->nb[3] / sizeof(float)),
++            b_off, total_b_rows
++        };
++        ggml_vk_dispatch_pipeline(ctx, subctx, p_fwht, { d_B, d_Y }, pc_fwht, { nb, total_b_rows, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++        ctx->prealloc_y_last_pipeline_used = p_fwht.get();
++        ctx->prealloc_y_last_tensor_used = src1;
++        ctx->prealloc_y_last_k_padded = false;
++    }
++
++    vk_trellis_mm_pc pc_mm = {
++        K, M, n_exp_used, nb,
++        a_off, d_off,
++        ne02, ne11, ne12, 1u, 1u,
++        (uint32_t)(src0->nb[1] / 2u),
++        (uint32_t)(src0->nb[2] / 2u),
++        (uint32_t)(src0->nb[3] / 2u),
++        (uint32_t)(dst->nb[1] / sizeof(float)),
++        (uint32_t)(dst->nb[2] / sizeof(float)),
++        (uint32_t)(dst->nb[3] / sizeof(float)),
++        ids_off,
++        (uint32_t)(src2->nb[1] / sizeof(int32_t))
++    };
++    const uint32_t num_m_tiles = (M + 15u) / 16u;
++    const uint32_t gx = ggml_vk_trellis_persist_gx(ctx->device, num_m_tiles);
++    ggml_vk_dispatch_pipeline(ctx, subctx, p_mm, { d_A, d_Y, d_D, d_Lut, d_I }, pc_mm, { gx, n_exp_used, ne12 });
++    ctx->prealloc_y_need_sync = true;
++}
++
+ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+     ggml_tensor * src1 = dst->src[1];
+     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
++    if (ggml_vk_is_trellis_type(src0->type)) {
++        ggml_vk_mul_mat_trellis(ctx, subctx, src0, src1, dst);
++        return;
++    }
+ 
+     // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
+     // where the M dimension is very large.
+@@ -8093,6 +8454,10 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_tensor * src1 = dst->src[1];
+     ggml_tensor * src2 = dst->src[2];
+     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
++    if (ggml_vk_is_trellis_type(src0->type)) {
++        ggml_vk_mul_mat_id_trellis(ctx, subctx, src0, src1, src2, dst);
++        return;
++    }
+     if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
+     } else {
+@@ -13766,6 +14131,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
+         return false;
+     }
++    if ((ops.begin()[0] == GGML_OP_MUL_MAT || ops.begin()[0] == GGML_OP_MUL_MAT_ID) &&
++        ggml_vk_is_trellis_type(cgraph->nodes[node_idx]->src[0]->type)) {
++        return false;
++    }
+ 
+     if ((ops.size() == 2 || ops.size() == 3 || ops.size() == 4) &&
+         ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
+@@ -15699,6 +16068,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 if (ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                     return false;
+                 }
++                if (ggml_vk_is_trellis_type(src0_type)) {
++                    if (!device->fp16 || !device->subgroup_shuffle || op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++                        return false;
++                    }
++                    if (op->src[0]->ne[0] % 128 != 0 || !ggml_vk_dim01_contiguous(op->src[0])) {
++                        return false;
++                    }
++                    if (op->op == GGML_OP_MUL_MAT_ID && (op->src[0]->ne[3] != 1 || op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1)) {
++                        return false;
++                    }
++                    return true;
++                }
+                 switch (src0_type) {
+                     case GGML_TYPE_F32:
+                     case GGML_TYPE_F16:
+@@ -16703,6 +17084,7 @@ vk_device_struct::~vk_device_struct() {
+     device.destroyFence(fence);
+ 
+     ggml_vk_destroy_buffer(sync_staging);
++    if (trellis_lut_buf) { ggml_vk_destroy_buffer(trellis_lut_buf); trellis_lut_buf = nullptr; }
+ 
+     if (compute_queue) compute_queue->cmd_pool.destroy(device);
+     if (transfer_queue) transfer_queue->cmd_pool.destroy(device);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis_f16.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis_f16.comp
+new file mode 100644
+index 0000000..8730651
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis_f16.comp
+@@ -0,0 +1,186 @@
++#version 450
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_control_flow_attributes : enable
++
++#ifndef TRELLIS_FMT
++#define TRELLIS_FMT 35
++#endif
++
++#define RN 2
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly  buffer DataA { uint16_t  data[]; } data_a;
++layout(binding = 1) writeonly buffer DataX { float16_t data[]; } data_x;
++layout(binding = 2) readonly  buffer DataL { f16vec4   data[]; } data_lut;
++
++layout(push_constant) uniform PushConstants {
++    uint K;
++    uint M;
++    uint nb;
++    uint a_offset;
++    uint ne02;
++    uint a_nb1_u16;
++    uint a_nb2_u16;
++    uint a_nb3_u16;
++} pc;
++
++#if TRELLIS_FMT == 3
++shared float16_t st_lut3[1024];
++#else
++shared f16vec2 st_lut[4096];
++#endif
++
++uint reconstruct_st(uint a_row_base, uint b_start, uint l, uint sh8, uint sh4) {
++    if (b_start == 0u) return 55u;
++    const uint b_prev = b_start - 1u;
++#if TRELLIS_FMT == 35
++    const uint blk = a_row_base + b_prev * 29u;
++    const uint lo  = uint(data_a.data[blk + 1u + l]);
++    const uint b2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint hi4 = (uint(data_a.data[blk + 25u + ((l & 7u) >> 1u)]) >> (sh8 + sh4)) & 0xFu;
++    const uint s2  = ((lo >> 14u) | (b2 << 2u)) & 0x7Fu;
++    const uint s3  = ((b2 >> 5u)  | (hi4 << 3u)) & 0x7Fu;
++    return ((s2 << 7u) | s3) & 0xFFFu;
++#elif TRELLIS_FMT == 2
++    const uint blk = a_row_base + b_prev * 17u;
++    const uint b16 = uint(data_a.data[blk + 1u + l]);
++    return (((b16 >> 4u) & 0xFu) << 8u) | (((b16 >> 8u) & 0xFu) << 4u) | ((b16 >> 12u) & 0xFu);
++#else
++    const uint blk = a_row_base + b_prev * 25u;
++    const uint w0  = (uint(data_a.data[blk +  1u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint w1  = (uint(data_a.data[blk +  9u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint w2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint b24 = w0 | (w1 << 8u) | (w2 << 16u);
++    return ((((b24 >> 12u) & 7u) << 9u) | (((b24 >> 15u) & 7u) << 6u) | (((b24 >> 18u) & 7u) << 3u) | ((b24 >> 21u) & 7u)) & 0x3FFu;
++#endif
++}
++
++#if USE_SHUFFLE
++float reduce32_shuffle(float v) {
++    v += subgroupShuffleXor(v, 16u);
++    v += subgroupShuffleXor(v,  8u);
++    v += subgroupShuffleXor(v,  4u);
++    v += subgroupShuffleXor(v,  2u);
++    v += subgroupShuffleXor(v,  1u);
++    return v;
++}
++#endif
++
++void main() {
++    const uint tid = gl_LocalInvocationID.x;
++    const uint l   = tid & 15u;
++    const uint by  = (tid >> 4u) & 1u;
++    const uint rz  = tid >> 5u;
++
++#if TRELLIS_FMT == 3
++    {
++        const f16vec4 v = data_lut.data[tid];
++        st_lut3[tid * 4u + 0u] = v.x;
++        st_lut3[tid * 4u + 1u] = v.y;
++        st_lut3[tid * 4u + 2u] = v.z;
++        st_lut3[tid * 4u + 3u] = v.w;
++    }
++#else
++    [[unroll]] for (uint i = tid; i < 2048u; i += 256u) {
++        const f16vec4 v = data_lut.data[i];
++        st_lut[i * 2u]      = v.xy;
++        st_lut[i * 2u + 1u] = v.zw;
++    }
++#endif
++    barrier();
++
++    const uint sh8 = (l & 1u) << 3u;
++    const uint sh4 = (l >> 3u) << 2u;
++
++    const uint batch   = gl_WorkGroupID.y;
++    const uint i03     = batch / pc.ne02;
++    const uint i02     = batch - i03 * pc.ne02;
++    const uint a_bbase = pc.a_offset + i03 * pc.a_nb3_u16 + i02 * pc.a_nb2_u16;
++    const uint x_bbase = batch * pc.M * pc.K;
++
++    const uint b_start = (by * pc.nb) >> 1u;
++    const uint b_end   = ((by + 1u) * pc.nb) >> 1u;
++    if (b_start >= b_end) return;
++
++    const uint rows_per_wg = 8u * uint(RN);
++    const uint num_m_tiles = (pc.M + rows_per_wg - 1u) / rows_per_wg;
++
++    for (uint tile_m = gl_WorkGroupID.x; tile_m < num_m_tiles; tile_m += gl_NumWorkGroups.x) {
++        const uint row0 = (tile_m * 8u + rz) * uint(RN);
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            const uint row = row0 + r;
++            if (row >= pc.M) break;
++            const uint a_rbase = a_bbase + row * pc.a_nb1_u16;
++            const uint x_rbase = x_bbase + row * pc.K;
++            uint s = reconstruct_st(a_rbase, b_start, l, sh8, sh4);
++
++            for (uint b = b_start; b < b_end; ++b) {
++                const uint x_off = x_rbase + b * 128u + l;
++#if TRELLIS_FMT == 35
++                const uint blk = a_rbase + b * 29u;
++                const float16_t d = float16_t(unpackHalf2x16(uint(data_a.data[blk])).x);
++                const uint lo  = uint(data_a.data[blk + 1u + l]);
++                const uint b2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint hi4 = (uint(data_a.data[blk + 25u + ((l & 7u) >> 1u)]) >> (sh8 + sh4)) & 0xFu;
++
++                s = ((s << 7u) | (lo & 0x7Fu)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s] * d;
++                data_x.data[x_off +   0u] = w0.x;
++                data_x.data[x_off +  16u] = w0.y;
++
++                s = ((s << 7u) | ((lo >> 7u) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s] * d;
++                data_x.data[x_off +  32u] = w1.x;
++                data_x.data[x_off +  48u] = w1.y;
++
++                s = ((s << 7u) | (((lo >> 14u) | (b2 << 2u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s] * d;
++                data_x.data[x_off +  64u] = w2.x;
++                data_x.data[x_off +  80u] = w2.y;
++
++                s = ((s << 7u) | (((b2 >> 5u) | (hi4 << 3u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s] * d;
++                data_x.data[x_off +  96u] = w3.x;
++                data_x.data[x_off + 112u] = w3.y;
++#elif TRELLIS_FMT == 2
++                const uint blk = a_rbase + b * 17u;
++                const float16_t d = float16_t(unpackHalf2x16(uint(data_a.data[blk])).x);
++                const uint b16 = uint(data_a.data[blk + 1u + l]);
++
++                s = ((s << 4u) | (b16 & 0xFu)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s] * d;
++                data_x.data[x_off +   0u] = w0.x;
++                data_x.data[x_off +  16u] = w0.y;
++
++                s = ((s << 4u) | ((b16 >> 4u) & 0xFu)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s] * d;
++                data_x.data[x_off +  32u] = w1.x;
++                data_x.data[x_off +  48u] = w1.y;
++
++                s = ((s << 4u) | ((b16 >> 8u) & 0xFu)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s] * d;
++                data_x.data[x_off +  64u] = w2.x;
++                data_x.data[x_off +  80u] = w2.y;
++
++                s = ((s << 4u) | (b16 >> 12u)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s] * d;
++                data_x.data[x_off +  96u] = w3.x;
++                data_x.data[x_off + 112u] = w3.y;
++#else
++                const uint blk = a_rbase + b * 25u;
++                const float16_t d = float16_t(unpackHalf2x16(uint(data_a.data[blk])).x);
++                const uint w0  = (uint(data_a.data[blk +  1u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint w1  = (uint(data_a.data[blk +  9u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint w2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint b24 = w0 | (w1 << 8u) | (w2 << 16u);
++                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
++                    s = ((s << 3u) | ((b24 >> (3u * k)) & 7u)) & 0x3FFu;
++                    data_x.data[x_off + k * 16u] = st_lut3[s] * d;
++                }
++#endif
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_trellis.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_trellis.comp
+new file mode 100644
+index 0000000..99eb259
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_trellis.comp
+@@ -0,0 +1,427 @@
++#version 450
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_control_flow_attributes : enable
++
++#ifndef TRELLIS_FMT
++#define TRELLIS_FMT 35
++#endif
++#ifndef BM
++#define BM 1
++#endif
++#ifndef IS_MOE
++#define IS_MOE 0
++#endif
++#ifndef USE_SHUFFLE
++#define USE_SHUFFLE 1
++#endif
++#if USE_SHUFFLE
++#extension GL_KHR_shader_subgroup_shuffle : require
++#endif
++
++#if BM == 1
++#define RN 2
++#else
++#define RN 1
++#endif
++
++// 1D workgroup (256 threads) = 16 trellis lanes x 2 K-chunks x 8 row-groups.
++// 1D layout guarantees portable mapping across AMD RADV, NVIDIA, and Intel Mesa ANV.
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly  buffer DataA { uint16_t data[]; } data_a;
++layout(binding = 1) readonly  buffer DataB { float    data[]; } data_b;
++layout(binding = 2) writeonly buffer DataD { float    data[]; } data_d;
++layout(binding = 3) readonly  buffer DataL { f16vec4  data[]; } data_lut;
++#if IS_MOE
++layout(binding = 4) readonly  buffer DataI { int      data[]; } data_ids;
++#endif
++
++layout(push_constant) uniform PushConstants {
++    uint K;
++    uint M;
++    uint N;
++    uint nb;
++    uint a_offset;
++    uint d_offset;
++    uint ne02;
++    uint ne11;
++    uint ne12;
++    uint r2;
++    uint r3;
++    uint a_nb1_u16;
++    uint a_nb2_u16;
++    uint a_nb3_u16;
++    uint d_nb1;
++    uint d_nb2;
++    uint d_nb3;
++    uint ids_offset;
++    uint ids_nb1;
++} pc;
++
++#if TRELLIS_FMT == 3
++shared float16_t st_lut3[1024];
++#else
++shared f16vec2 st_lut[4096];
++#endif
++#if !USE_SHUFFLE
++// Portable shared-memory reduction buffer (used on Intel Mesa ANV / GPUs without subgroup shuffle)
++shared float rbuf[8][RN][32];
++#endif
++
++uint reconstruct_st(uint a_row_base, uint b_start, uint l, uint sh8, uint sh4) {
++    if (b_start == 0u) {
++        return 55u;
++    }
++    const uint b_prev = b_start - 1u;
++#if TRELLIS_FMT == 35
++    const uint blk = a_row_base + b_prev * 29u;
++    const uint lo  = uint(data_a.data[blk + 1u + l]);
++    const uint b2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint hi4 = (uint(data_a.data[blk + 25u + ((l & 7u) >> 1u)]) >> (sh8 + sh4)) & 0xFu;
++    const uint s2  = ((lo >> 14u) | (b2 << 2u)) & 0x7Fu;
++    const uint s3  = ((b2 >> 5u)  | (hi4 << 3u)) & 0x7Fu;
++    return ((s2 << 7u) | s3) & 0xFFFu;
++#elif TRELLIS_FMT == 2
++    const uint blk = a_row_base + b_prev * 17u;
++    const uint b16 = uint(data_a.data[blk + 1u + l]);
++    return (((b16 >> 4u) & 0xFu) << 8u) | (((b16 >> 8u) & 0xFu) << 4u) | ((b16 >> 12u) & 0xFu);
++#else
++    const uint blk = a_row_base + b_prev * 25u;
++    const uint w0  = (uint(data_a.data[blk +  1u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint w1  = (uint(data_a.data[blk +  9u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint w2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++    const uint b24 = w0 | (w1 << 8u) | (w2 << 16u);
++    return ((((b24 >> 12u) & 7u) << 9u) | (((b24 >> 15u) & 7u) << 6u) | (((b24 >> 18u) & 7u) << 3u) | ((b24 >> 21u) & 7u)) & 0x3FFu;
++#endif
++}
++
++#if USE_SHUFFLE
++float reduce32_shuffle(float v) {
++    v += subgroupShuffleXor(v, 16u);
++    v += subgroupShuffleXor(v,  8u);
++    v += subgroupShuffleXor(v,  4u);
++    v += subgroupShuffleXor(v,  2u);
++    v += subgroupShuffleXor(v,  1u);
++    return v;
++}
++#endif
++
++void main() {
++    const uint tid   = gl_LocalInvocationID.x; // 0..255
++    const uint l     = tid & 15u;              // 0..15 (trellis lane)
++    const uint by    = (tid >> 4u) & 1u;       // 0..1  (2 K-chunks)
++    const uint rz    = tid >> 5u;              // 0..7  (8 row-groups)
++    const uint tid32 = tid & 31u;              // 0..31 within rz
++
++    // Coalesced copy of precomputed LUT into on-chip LDS ONCE per persistent WG!
++#if TRELLIS_FMT == 3
++    {
++        const f16vec4 v = data_lut.data[tid];
++        st_lut3[tid * 4u + 0u] = v.x;
++        st_lut3[tid * 4u + 1u] = v.y;
++        st_lut3[tid * 4u + 2u] = v.z;
++        st_lut3[tid * 4u + 3u] = v.w;
++    }
++#else
++    [[unroll]] for (uint i = tid; i < 2048u; i += 256u) {
++        const f16vec4 v = data_lut.data[i];
++        st_lut[i * 2u]      = v.xy;
++        st_lut[i * 2u + 1u] = v.zw;
++    }
++#endif
++    barrier();
++
++    const uint sh8 = (l & 1u) << 3u;
++    const uint sh4 = (l >> 3u) << 2u;
++    const uint b_start = (by * pc.nb) >> 1u;
++    const uint b_end   = ((by + 1u) * pc.nb) >> 1u;
++
++#if IS_MOE
++    const uint e_idx = gl_WorkGroupID.y;
++    const uint t_idx = gl_WorkGroupID.z;
++    const int exp_id = data_ids.data[pc.ids_offset + t_idx * pc.ids_nb1 + e_idx];
++    const bool valid_exp = (exp_id >= 0) && (uint(exp_id) < pc.ne02);
++    const uint safe_exp  = valid_exp ? uint(exp_id) : 0u;
++    const uint a_batch_base = pc.a_offset + safe_exp * pc.a_nb2_u16;
++    const uint b_col_idx = t_idx * pc.ne11 + (e_idx % pc.ne11);
++    const uint b_base0   = b_col_idx * pc.K;
++    const uint d_base    = pc.d_offset + t_idx * pc.d_nb2 + e_idx * pc.d_nb1;
++#else
++    const uint col0  = gl_WorkGroupID.y * uint(BM);
++    const uint batch = gl_WorkGroupID.z;
++    const uint i13   = batch / pc.ne12;
++    const uint i12   = batch - i13 * pc.ne12;
++    const uint i03   = i13 / pc.r3;
++    const uint i02   = i12 / pc.r2;
++    const uint a_batch_base = pc.a_offset + i03 * pc.a_nb3_u16 + i02 * pc.a_nb2_u16;
++    const uint b_batch_base = batch * pc.N * pc.K;
++    const uint d_batch_base = pc.d_offset + i13 * pc.d_nb3 + i12 * pc.d_nb2;
++    uint b_col_base[BM];
++    [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++        const uint cm = min(col0 + m, pc.N - 1u);
++        b_col_base[m] = b_batch_base + cm * pc.K;
++    }
++#endif
++
++    const uint rows_per_wg = 8u * uint(RN);
++    const uint num_m_tiles = (pc.M + rows_per_wg - 1u) / rows_per_wg;
++
++    for (uint tile_m = gl_WorkGroupID.x; tile_m < num_m_tiles; tile_m += gl_NumWorkGroups.x) {
++        const uint row0 = (tile_m * 8u + rz) * uint(RN);
++
++        uint a_row_base[RN];
++        uint st[RN];
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            const uint srow = min(row0 + r, pc.M - 1u);
++            a_row_base[r] = a_batch_base + srow * pc.a_nb1_u16;
++            st[r] = (b_start < b_end) ? reconstruct_st(a_row_base[r], b_start, l, sh8, sh4) : 55u;
++        }
++
++        float acc[BM][RN];
++        [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                acc[m][r] = 0.0;
++            }
++        }
++
++        for (uint b = b_start; b < b_end; ++b) {
++            const uint blk_off = b * 128u + l;
++#if BM == 1
++#if IS_MOE
++            const uint b_off = b_base0 + blk_off;
++#else
++            const uint b_off = b_col_base[0] + blk_off;
++#endif
++            const float bv0 = data_b.data[b_off +   0u];
++            const float bv1 = data_b.data[b_off +  16u];
++            const float bv2 = data_b.data[b_off +  32u];
++            const float bv3 = data_b.data[b_off +  48u];
++            const float bv4 = data_b.data[b_off +  64u];
++            const float bv5 = data_b.data[b_off +  80u];
++            const float bv6 = data_b.data[b_off +  96u];
++            const float bv7 = data_b.data[b_off + 112u];
++
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++#if TRELLIS_FMT == 35
++                const uint blk = a_row_base[r] + b * 29u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint lo  = uint(data_a.data[blk + 1u + l]);
++                const uint b2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint hi4 = (uint(data_a.data[blk + 25u + ((l & 7u) >> 1u)]) >> (sh8 + sh4)) & 0xFu;
++
++                uint s = st[r];
++                s = ((s << 7u) | (lo & 0x7Fu)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s];
++                float bacc = fma(float(w0.y), bv1, float(w0.x) * bv0);
++
++                s = ((s << 7u) | ((lo >> 7u) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s];
++                bacc = fma(float(w1.x), bv2, bacc);
++                bacc = fma(float(w1.y), bv3, bacc);
++
++                s = ((s << 7u) | (((lo >> 14u) | (b2 << 2u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s];
++                bacc = fma(float(w2.x), bv4, bacc);
++                bacc = fma(float(w2.y), bv5, bacc);
++
++                s = ((s << 7u) | (((b2 >> 5u) | (hi4 << 3u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s];
++                bacc = fma(float(w3.x), bv6, bacc);
++                bacc = fma(float(w3.y), bv7, bacc);
++
++                st[r] = s;
++                acc[0][r] = fma(bacc, d, acc[0][r]);
++#elif TRELLIS_FMT == 2
++                const uint blk = a_row_base[r] + b * 17u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint b16 = uint(data_a.data[blk + 1u + l]);
++
++                uint s = st[r];
++                s = ((s << 4u) | (b16 & 0xFu)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s];
++                float bacc = fma(float(w0.y), bv1, float(w0.x) * bv0);
++
++                s = ((s << 4u) | ((b16 >> 4u) & 0xFu)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s];
++                bacc = fma(float(w1.x), bv2, bacc);
++                bacc = fma(float(w1.y), bv3, bacc);
++
++                s = ((s << 4u) | ((b16 >> 8u) & 0xFu)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s];
++                bacc = fma(float(w2.x), bv4, bacc);
++                bacc = fma(float(w2.y), bv5, bacc);
++
++                s = ((s << 4u) | (b16 >> 12u)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s];
++                bacc = fma(float(w3.x), bv6, bacc);
++                bacc = fma(float(w3.y), bv7, bacc);
++
++                st[r] = s;
++                acc[0][r] = fma(bacc, d, acc[0][r]);
++#else
++                const uint blk = a_row_base[r] + b * 25u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint w0  = (uint(data_a.data[blk +  1u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint w1  = (uint(data_a.data[blk +  9u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint w2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint b24 = w0 | (w1 << 8u) | (w2 << 16u);
++                const float bvs[8] = float[8](bv0, bv1, bv2, bv3, bv4, bv5, bv6, bv7);
++                uint s = st[r];
++                float bacc = 0.0;
++                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
++                    s = ((s << 3u) | ((b24 >> (3u * k)) & 7u)) & 0x3FFu;
++                    bacc = fma(float(st_lut3[s]), bvs[k], bacc);
++                }
++                st[r] = s;
++                acc[0][r] = fma(bacc, d, acc[0][r]);
++#endif
++            }
++#else // BM > 1
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++#if TRELLIS_FMT == 35
++                const uint blk = a_row_base[r] + b * 29u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint lo  = uint(data_a.data[blk + 1u + l]);
++                const uint b2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint hi4 = (uint(data_a.data[blk + 25u + ((l & 7u) >> 1u)]) >> (sh8 + sh4)) & 0xFu;
++                const uint syms[4] = uint[4](
++                    lo & 0x7Fu,
++                    (lo >> 7u) & 0x7Fu,
++                    ((lo >> 14u) | (b2 << 2u)) & 0x7Fu,
++                    ((b2 >> 5u)  | (hi4 << 3u)) & 0x7Fu
++                );
++                uint s = st[r];
++                float bacc[BM];
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) bacc[m] = 0.0;
++                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++                    s = ((s << 7u) | syms[k]) & 0xFFFu;
++                    const f16vec2 w = st_lut[s];
++                    const float wa = float(w.x);
++                    const float wb = float(w.y);
++                    const uint o_a = blk_off + k * 32u;
++                    const uint o_b = o_a + 16u;
++                    [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++                        bacc[m] = fma(wa, data_b.data[b_col_base[m] + o_a], bacc[m]);
++                        bacc[m] = fma(wb, data_b.data[b_col_base[m] + o_b], bacc[m]);
++                    }
++                }
++                st[r] = s;
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) acc[m][r] = fma(bacc[m], d, acc[m][r]);
++#elif TRELLIS_FMT == 2
++                const uint blk = a_row_base[r] + b * 17u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint b16 = uint(data_a.data[blk + 1u + l]);
++                uint s = st[r];
++                float bacc[BM];
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) bacc[m] = 0.0;
++                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++                    s = ((s << 4u) | ((b16 >> (4u * k)) & 0xFu)) & 0xFFFu;
++                    const f16vec2 w = st_lut[s];
++                    const float wa = float(w.x);
++                    const float wb = float(w.y);
++                    const uint o_a = blk_off + k * 32u;
++                    const uint o_b = o_a + 16u;
++                    [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++                        bacc[m] = fma(wa, data_b.data[b_col_base[m] + o_a], bacc[m]);
++                        bacc[m] = fma(wb, data_b.data[b_col_base[m] + o_b], bacc[m]);
++                    }
++                }
++                st[r] = s;
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) acc[m][r] = fma(bacc[m], d, acc[m][r]);
++#else
++                const uint blk = a_row_base[r] + b * 25u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint w0  = (uint(data_a.data[blk +  1u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint w1  = (uint(data_a.data[blk +  9u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint w2  = (uint(data_a.data[blk + 17u + (l >> 1u)]) >> sh8) & 0xFFu;
++                const uint b24 = w0 | (w1 << 8u) | (w2 << 16u);
++                uint s = st[r];
++                float bacc[BM];
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) bacc[m] = 0.0;
++                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
++                    s = ((s << 3u) | ((b24 >> (3u * k)) & 7u)) & 0x3FFu;
++                    const float w = float(st_lut3[s]);
++                    const uint o = blk_off + k * 16u;
++                    [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++                        bacc[m] = fma(w, data_b.data[b_col_base[m] + o], bacc[m]);
++                    }
++                }
++                st[r] = s;
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) acc[m][r] = fma(bacc[m], d, acc[m][r]);
++#endif
++            }
++#endif
++        }
++
++        // Reduction across the 32 threads (l=0..15, by=0..1) of each rz
++#if USE_SHUFFLE
++#if IS_MOE
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            const float tot = reduce32_shuffle(acc[0][r]);
++            if (tid32 == 0u && (row0 + r) < pc.M && valid_exp) {
++                data_d.data[d_base + row0 + r] = tot;
++            }
++        }
++#else
++        [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++            const uint cm = col0 + m;
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                const float tot = reduce32_shuffle(acc[m][r]);
++                if (tid32 == 0u && (row0 + r) < pc.M && cm < pc.N) {
++                    data_d.data[d_batch_base + cm * pc.d_nb1 + row0 + r] = tot;
++                }
++            }
++        }
++#endif
++#else // !USE_SHUFFLE (portable shared-memory reduction for Intel Mesa ANV)
++#if IS_MOE
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            rbuf[rz][r][tid32] = acc[0][r];
++        }
++        barrier();
++        if (tid32 < 16u) { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 16u]; }
++        barrier();
++        if (tid32 < 8u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 8u]; }
++        barrier();
++        if (tid32 < 4u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 4u]; }
++        barrier();
++        if (tid32 < 2u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 2u]; }
++        barrier();
++        if (tid32 == 0u && valid_exp) {
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                if ((row0 + r) < pc.M) {
++                    data_d.data[d_base + row0 + r] = rbuf[rz][r][0] + rbuf[rz][r][1];
++                }
++            }
++        }
++        barrier();
++#else
++        [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++            const uint cm = col0 + m;
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                rbuf[rz][r][tid32] = acc[m][r];
++            }
++            barrier();
++            if (tid32 < 16u) { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 16u]; }
++            barrier();
++            if (tid32 < 8u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 8u]; }
++            barrier();
++            if (tid32 < 4u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 4u]; }
++            barrier();
++            if (tid32 < 2u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][tid32] += rbuf[rz][r][tid32 + 2u]; }
++            barrier();
++            if (tid32 == 0u && cm < pc.N) {
++                [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                    if ((row0 + r) < pc.M) {
++                        data_d.data[d_batch_base + cm * pc.d_nb1 + row0 + r] = rbuf[rz][r][0] + rbuf[rz][r][1];
++                    }
++                }
++            }
++            barrier();
++        }
++#endif
++#endif
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht128.comp b/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht128.comp
+new file mode 100644
+index 0000000..04b09ef
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht128.comp
+@@ -0,0 +1,127 @@
++#version 450
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_control_flow_attributes : enable
++
++#ifndef OUT_F16
++#define OUT_F16 0
++#endif
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly  buffer SrcB { float data[]; } src_b;
++#if OUT_F16
++layout(binding = 1) writeonly buffer DstB { float16_t data[]; } dst_b;
++#else
++layout(binding = 1) writeonly buffer DstB { float data[]; } dst_b;
++#endif
++
++layout(push_constant) uniform PushConstants {
++    uint K;
++    uint ne11;
++    uint ne12;
++    uint ne13;
++    uint nb11;
++    uint nb12;
++    uint nb13;
++    uint b_offset;
++    uint padded_rows;
++} pc;
++
++shared float s[128];
++
++#if USE_SHUFFLE
++float reduce32_shuffle(float v) {
++    v += subgroupShuffleXor(v, 16u);
++    v += subgroupShuffleXor(v,  8u);
++    v += subgroupShuffleXor(v,  4u);
++    v += subgroupShuffleXor(v,  2u);
++    v += subgroupShuffleXor(v,  1u);
++    return v;
++}
++#endif
++
++void main() {
++    const uint blk = gl_WorkGroupID.x;
++    const uint row = gl_WorkGroupID.y;
++    if (row >= pc.padded_rows) {
++        return;
++    }
++
++    const uint tid = gl_LocalInvocationID.x;
++    const uint j0 = tid;
++    const uint j1 = tid + 64u;
++    const uint dst_base = row * pc.K + blk * 128u;
++    const uint total_rows = pc.ne11 * pc.ne12 * pc.ne13;
++
++    if (row >= total_rows) {
++#if OUT_F16
++        dst_b.data[dst_base + j0] = float16_t(0.0);
++        dst_b.data[dst_base + j1] = float16_t(0.0);
++#else
++        dst_b.data[dst_base + j0] = 0.0;
++        dst_b.data[dst_base + j1] = 0.0;
++#endif
++        return;
++    }
++
++    const uint i13 = row / (pc.ne11 * pc.ne12);
++    const uint rem1 = row - i13 * (pc.ne11 * pc.ne12);
++    const uint i12 = rem1 / pc.ne11;
++    const uint i11 = rem1 - i12 * pc.ne11;
++
++    const uint src_base = pc.b_offset + i13 * pc.nb13 + i12 * pc.nb12 + i11 * pc.nb11 + blk * 128u;
++    float v0 = src_b.data[src_base + j0];
++    float v1 = src_b.data[src_base + j1];
++
++    const uint s0 = (((j0 + 1u) * 0x9E3779B9u) >> 31u);
++    const uint s1 = (((j1 + 1u) * 0x9E3779B9u) >> 31u);
++    v0 = (s0 != 0u) ? -v0 : v0;
++    v1 = (s1 != 0u) ? -v1 : v1;
++
++    const float scale = 0.08838834764831845; // 1.0 / sqrt(128.0)
++
++    if (gl_SubgroupSize >= 64u) {
++        [[unroll]] for (uint len = 1u; len < 64u; len <<= 1u) {
++            const float o0 = subgroupShuffleXor(v0, len);
++            const float o1 = subgroupShuffleXor(v1, len);
++            const bool hi = (tid & len) != 0u;
++            v0 = hi ? (o0 - v0) : (v0 + o0);
++            v1 = hi ? (o1 - v1) : (v1 + o1);
++        }
++        const float out0 = (v0 + v1) * scale;
++        const float out1 = (v0 - v1) * scale;
++#if OUT_F16
++        dst_b.data[dst_base + j0] = float16_t(out0);
++        dst_b.data[dst_base + j1] = float16_t(out1);
++#else
++        dst_b.data[dst_base + j0] = out0;
++        dst_b.data[dst_base + j1] = out1;
++#endif
++        return;
++    }
++
++    s[j0] = v0;
++    s[j1] = v1;
++    barrier();
++
++    [[unroll]] for (uint len = 1u; len < 128u; len <<= 1u) {
++        const uint grp = tid / len;
++        const uint rem = tid - grp * len;
++        const uint idx = grp * (len << 1u) + rem;
++        const float u = s[idx];
++        const float v = s[idx + len];
++        s[idx]       = u + v;
++        s[idx + len] = u - v;
++        barrier();
++    }
++
++#if OUT_F16
++    dst_b.data[dst_base + j0] = float16_t(s[j0] * scale);
++    dst_b.data[dst_base + j1] = float16_t(s[j1] * scale);
++#else
++    dst_b.data[dst_base + j0] = s[j0] * scale;
++    dst_b.data[dst_base + j1] = s[j1] * scale;
++#endif
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index dba9d8c..0be03c4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1112,6 +1112,17 @@ void process_shaders() {
+     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
+     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
++    string_to_spv("trellis_fwht128",     "trellis_fwht128.comp", {{"OUT_F16", "0"}});
++    string_to_spv("trellis_fwht128_f16", "trellis_fwht128.comp", {{"OUT_F16", "1"}});
++    for (std::string fmt : {"35", "2", "3"}) {
++        string_to_spv("mul_mat_trellis" + fmt + "_bm1",       "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "1"}});
++        string_to_spv("mul_mat_trellis" + fmt + "_bm8",       "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "8"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "1"}});
++        string_to_spv("mul_mat_id_trellis" + fmt,             "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "1"}, {"USE_SHUFFLE", "1"}});
++        string_to_spv("mul_mat_trellis" + fmt + "_bm1_shmem", "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "0"}});
++        string_to_spv("mul_mat_trellis" + fmt + "_bm8_shmem", "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "8"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "0"}});
++        string_to_spv("mul_mat_id_trellis" + fmt + "_shmem",  "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "1"}, {"USE_SHUFFLE", "0"}});
++        string_to_spv("dequant_trellis" + fmt + "_f16",       "dequant_trellis_f16.comp", {{"TRELLIS_FMT", fmt}});
++    }
+     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
+     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
+     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
 index f8cf75b..fb2512a 100644
 --- a/ggml/src/ggml.c

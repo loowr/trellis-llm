@@ -141,6 +141,28 @@ With `TRELLIS35` proven on `LFM3-1.7B`, we brought the two big lessons together 
    - **WikiText-2 PPL (4,096 tok):** **`7.22 ± 0.42`** (beats Unsloth's imatrix `UD-Q4_K_M` at `7.41 ± 0.44` completely data-free!)
    - **`perf stat`:** Memory stalls dropped from `64.0% → 38.6%`, IPC nearly doubled from `0.56 → 1.08`!
 
+### 10. Breaking the DDR5 & Laptop Ceiling: Native `ggml-vulkan` for UMA iGPUs
+
+Benchmarking four CPUs across DDR4 and DDR5 exposed a second roofline truth:
+- **8-core desktop/APU CPUs** (`i7-9700KF` DDR4, `Ryzen 7 8845HS` DDR5 with AVX-512 VNNI) are heavily memory-stalled on `Q4_0` (`68–81%` stalls), so `TRELLIS35` beats `Q4_0` on both.
+- **4-core thin-and-light laptops** (`i5-1135G7` 15W Tiger Lake, `i5-7300HQ` Kaby Lake) lack enough CPU cores to outrun 30–38 GB/s DDR4 (`17%` stalls on `Q4_0` for `i5-1135G7` → `TRELLIS35` dropped `-35.5%` on CPU).
+- **Yet every modern laptop and mini-PC APU already has a massively parallel integrated GPU bolted directly to that exact same slow DDR4/DDR5 RAM!**
+
+Building a fast `ggml-vulkan` backend for Trellis went through six measured iterations on AMD Radeon 780M (RDNA 3, `wave64`), NVIDIA RTX 2080 SUPER (Turing, `warp32`), and Intel Iris Xe (Tiger Lake GT2, Mesa ANV):
+
+1. **v1 (`46.83 tok/s` `tg128`, `230 tok/s` `pp128` on 780M):** Direct port of 16-lane hash + 16-entry `g_lut` in LDS. Profiling (`GGML_VK_PERF_LOGGER=1`) showed even `TRELLIS2` stalled at `203 us` (`~21 GB/s`) due to 4 bank-conflicting LDS lookups/step and long serial `nb`-block chains.
+2. **Dead End — Pure-ALU polynomial/ternary `gauss_q16()` & in-loop fused `FWHT_128`:** Fused in-loop `FWHT_128` (15 barriers/block) halved `tg128` (`46.8 → 22.7 tok/s`), and branchy pure-ALU `gauss_q16()` hurt RDNA 3 by `-33%`. Reverted.
+3. **Breakthrough #1 — Random-Access K-Parallelism:** Even though the trellis state carries across block boundaries, the 12-bit state window only spans **2 symbols** (`TRELLIS35`) or **3 symbols** (`TRELLIS2`) — strictly less than one 4-step block! Therefore any thread jumping into block `b_start > 0` reconstructs its **exact** entering state in 2 cycles from block `b_start - 1`. Splitting `K` across `by = 0..1` (`2` K-chunks) cuts serial depth in half with only 1 extra block read per row.
+4. **Breakthrough #2 — Exact `16,384` B Pinned On-Chip LDS LUT (`st_lut[4096]` in `f16vec2`) + Persistent Workgroups:**
+   - Every decoded `(wa, wb)` pair is an exact integer in `[-94, +94]` — 100% bit-exact in `f16vec2` (`4,096 × 4 B = 16,384 B` = exact `16.00 KB`).
+   - Reading `st_lut[4096]` from global VRAM (v4) thrashed RDNA 3's 32 KB L1D (`64.3 → 48.7 tok/s`); recomputing it per workgroup (v3) wasted `~29 us` on `m=7680` (480 WGs).
+   - **Solution (v5/v6):** Precompute the 18 KB LUT (`4096 × f16vec2` + `1024 × f16`) once in a device buffer (`device->trellis_lut_buf`), launch CU-aligned persistent workgroups (`48/64` on UMA, `128/144` on dGPU), copy `st_lut[4096]` into LDS **once** via 8 coalesced `f16vec4` loads/thread, and stream across all `M` tiles with zero L1D contention and `< 0.5 us` total LUT overhead!
+   - Eliminating the 256-byte fallback reduction buffer via compile-time `#if USE_SHUFFLE` kept LDS at **exactly `16,384 B`** (`4` WGs/CU on RDNA 3's 64 KB LDS, `3` WGs/SM on Turing's 48 KB SMEM) — lifting Radeon 780M `TRELLIS35` to **`67.81 tok/s`** (beating `Q4_0` `66.05` and `Q4_K_M` `63.62`) and `TRELLIS2` to **`81.69 tok/s`** (`+23.7%` vs `Q4_0`, `+28.4%` vs `Q4_K_M`)!
+5. **Breakthrough #3 — Matrix Core (`KHR_coopmat` / `NV_coopmat2`) Prefill + `prealloc_y` FWHT Caching:**
+   - For `N >= 16`, `dequant_trellis_f16.comp` decodes rotated weights `W_rot` directly to FP16 (no inverse FWHT!) while `trellis_fwht128_f16` rotates `B` to FP16 (cached in `ctx->prealloc_y` across `Q/K/V` and `gate/up`), then dispatches `ggml-vulkan`'s native `F16 × F16` Matrix Core GEMM — jumping `pp128` **`3.2×`** on Radeon 780M (`230 → 753 tok/s`) and **`6.4×`** on RTX 2080 SUPER (`567 → 3,600–3,838 tok/s`).
+6. **Intel Mesa ANV Portability Fix (`0889c2f`):** Testing on Tiger Lake Iris Xe caught a classic Intel ANV subgroup bug (dynamic SIMD16/32 subgroup selection miscompiling `subgroupShuffleXor(v, 16u)` without explicit subgroup-size control). Switching to a **1D workgroup (`local_size_x = 256`)** and selecting the `USE_SHUFFLE=0` shared-memory reduction variant on `VK_VENDOR_ID_INTEL` made Intel Iris Xe **100% token-for-token identical to CPU**, lifting `TRELLIS35` `+11.8%` over the 15W CPU (`13.75 → 15.37 tok/s`) and putting `TRELLIS2` (`17.80 tok/s`) `+12.8%` ahead of `Q4_K_M` (`15.78 tok/s`).
+7. **35B MoE on an Integrated GPU:** On `loowr-nix` (32 GiB RAM), `Qwen4-35B-A3B-UD-Q4_K_M` (~34 GiB) cannot fit in memory, whereas `Qwen4-35B-A3B-TRELLIS35` (`26.58 GiB`) offloads all 40 layers (`-ngl 99`) to the Radeon 780M iGPU and runs at **`23.13 tok/s` `tg64` / `102.25 tok/s` `pp128`** (`1.59×` decode / `2.64×` prefill over the 8c Zen 4 AVX-512 CPU), verified token-for-token exact against CPU!
+
 ---
 
 ## Part 2: Exact Binary & Mathematical Specification
@@ -188,7 +210,7 @@ The orthonormal `FWHT_128` scales by `1 / sqrt(128)` (`0.08838834764831845f`).
 
 ### Modified Files in `llama.cpp` (`patches/llama-trellis.patch`)
 
-11 files total (+2,196 / -1 lines against `372dc5c`, commit `1fd104b` on branch `trellis-v1`):
+17 files total (commit `0889c2f` on branch `trellis-v1` over `372dc5c`):
 - `ggml/include/ggml.h` — adds enum values `44..47` (`TRELLIS3`, `Q16_H128`, `TRELLIS2`, `TRELLIS35`).
 - `ggml/src/ggml-common.h` — struct definitions (`block_trellis3`, `block_q16_h128`, `block_trellis2`, `block_trellis35`) + shared constants.
 - `ggml/src/ggml-quants.h`, `ggml/src/ggml-quants.c` — scalar `dequantize_row_*`, `quantize_row_q16_h128_ref`, Hadamard helpers.
@@ -196,6 +218,7 @@ The orthonormal `FWHT_128` scales by `1 / sqrt(128)` (`0.08838834764831845f`).
 - `ggml/src/ggml-cpu/quants.h`, `ggml/src/ggml-cpu/arch/x86/quants.c` — AVX2 `FWHT_128` activation quantizer, zero-spill AVX2 + **AVX-512 BW+VL+VNNI** GEMV kernels (`2`-row `TRELLIS35`, `4`-row `TRELLIS2`, `vpdpwssd`, plus portable scalar `#else` fallbacks for all 3 formats!), `u = w + 96` L1-tiled `int8` SGEMM kernels (`4×3` `vpmaddubsw` AVX2 / `4×6` `vpdpbusd` AVX-512 VNNI), and scattered-pointer MoE `ggml_trellis3_sgemm_tile_ptrs` + `ggml_trellis35_sgemm_tile_ptrs`.
 - `ggml/src/ggml-cpu/ggml-cpu.c` — `type_traits_cpu` wiring + `ggml_compute_forward_mul_mat` / `mul_mat_id` SGEMM dispatch.
 - `ggml/src/ggml-cpu/ops.cpp` — exhaustive `switch` entries for the 4 new types (zero `-Wswitch` warnings).
+- `ggml/src/ggml-vulkan/ggml-vulkan-types.h`, `ggml-vulkan.cpp`, `vulkan-shaders/vulkan-shaders-gen.cpp`, `vulkan-shaders/{trellis_fwht128,mul_mat_trellis,dequant_trellis_f16}.comp` — native Vulkan compute backend (`USE_SHUFFLE=1` exact 16 KB LDS for AMD/NVIDIA + `USE_SHUFFLE=0` portable shared reduction for Intel Mesa ANV, persistent CU-aligned WGs, `MUL_MAT_ID` MoE, `prealloc_y` FWHT caching, and `dequant_trellis_f16` + `KHR_coopmat`/`NV_coopmat2` prefill).
 - `src/llama-model-loader.cpp` — allow loading Trellis tensor types.
 - `src/llama-vocab.cpp` — upstream-compatible `qwen4` pre-tokenizer support (`LLAMA_VOCAB_PRE_TYPE_QWEN35`, `ignore_merges = true`, `clean_spaces = false`).
 
@@ -207,8 +230,9 @@ The orthonormal `FWHT_128` scales by `1 / sqrt(128)` (`0.08838834764831845f`).
 | Role | Hardware | Key Specs |
 |---|---|---|
 | **Primary CPU Inference Testbench** | Intel Core i7-9700KF (Coffee Lake) | 8c/8t, AVX2 + FMA + F16C, 12 MiB L3, 64 GiB dual-channel DDR4 (`37.53 GB/s` sustained) |
-| **Secondary CPU / Roofline Contrast** | AMD Ryzen 7 8845HS (Zen 4) | 8 threads exposed, DDR5 (`50.55 GB/s` sustained) |
-| **GPU Encoder** | NVIDIA RTX 2080 SUPER (Turing `sm_75`) | 8 GiB VRAM, PyTorch `2.6.0+cu124`, Triton `3.2.0` |
+| **APU DDR5 CPU + iGPU Testbench** | AMD Ryzen 7 8845HS + Radeon 780M (Zen 4 / RDNA 3) | 8c AVX-512 VNNI + 12-CU RDNA 3 iGPU (`KHR_coopmat`, 26 GiB UMA), 32 GiB DDR5 (`51.90 GB/s` CPU / `~73 GB/s` GPU) |
+| **15W Laptop CPU + iGPU Testbench** | Intel Core i5-1135G7 + Iris Xe (Tiger Lake GT2) | 4c AVX-512 VNNI + 80-EU Iris Xe (`Mesa ANV`, 15W TDP), DDR4 (`37.7 GB/s`) |
+| **GPU Encoder + dGPU Contrast** | NVIDIA RTX 2080 SUPER (Turing `sm_75`) | 8 GiB GDDR6 (`496 GB/s`), PyTorch `2.6.0+cu124`, Triton `3.2.0` |
 
 ### Verification Suite (`tests/`)
 Run `./tests/run_tests.sh /path/to/llama-trellis` after building `llama-trellis` to verify all 5 C unit tests:
