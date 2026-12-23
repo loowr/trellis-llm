@@ -1,8 +1,8 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 973aea2..d1f5b96 100644
+index 973aea2..620f1d0 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -433,7 +433,11 @@ extern "C" {
+@@ -433,7 +433,14 @@ extern "C" {
          GGML_TYPE_Q1_0    = 41,
          GGML_TYPE_Q2_0    = 42,
          GGML_TYPE_F8_E4M3 = 43,
@@ -11,15 +11,18 @@ index 973aea2..d1f5b96 100644
 +        GGML_TYPE_Q16_H128 = 45,
 +        GGML_TYPE_TRELLIS2 = 46,
 +        GGML_TYPE_TRELLIS35 = 47,
-+        GGML_TYPE_COUNT   = 48,
++        GGML_TYPE_Q16_H256      = 48,
++        GGML_TYPE_TRELLIS25     = 49,
++        GGML_TYPE_TRELLIS35_256 = 50,
++        GGML_TYPE_COUNT   = 51,
      };
  
      // [TAG_GGML_PREC]
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index 1dbbe32..f342437 100644
+index 1dbbe32..67d8e63 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
-@@ -191,6 +191,44 @@ typedef struct {
+@@ -191,6 +191,68 @@ typedef struct {
  } block_q2_0;
  static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
  
@@ -53,6 +56,22 @@ index 1dbbe32..f342437 100644
 +} block_trellis35;
 +static_assert(sizeof(block_trellis35) == sizeof(ggml_half) + 56, "wrong trellis35 block size/padding");
 +
++#define QK_TRELLIS256 256
++#define TRELLIS256_STATE_MASK 0x0FFFu
++#define TRELLIS256_INIT_STATE 55u
++#define TRELLIS256_MULT16 0x9E37u
++typedef struct {
++    ggml_half d;               // per-256-block scale
++    uint8_t   qs[80];          // 32 lanes x 4 steps x 5 bits (2D: 2 w/step) = 640 bits = 80B -> 82B/256w = 2.5625 bpw
++} block_trellis25;
++static_assert(sizeof(block_trellis25) == sizeof(ggml_half) + 80, "wrong trellis25 block size/padding");
++
++typedef struct {
++    ggml_half d;               // per-256-block scale
++    uint8_t   qs[112];         // 32 lanes x 4 steps x 7 bits (2D: 2 w/step) = 896 bits = 112B -> 114B/256w = 3.5625 bpw
++} block_trellis35_256;
++static_assert(sizeof(block_trellis35_256) == sizeof(ggml_half) + 112, "wrong trellis35_256 block size/padding");
++
 +typedef struct {
 +    float   d;                 // per-128-block activation scale (amax / 84.0f)
 +    int32_t sum_q96;           // 96 * sum_{j=0..127} qs[j] for zero-overhead uint8 shift dot
@@ -61,14 +80,22 @@ index 1dbbe32..f342437 100644
 +} block_q16_h128;
 +static_assert(sizeof(block_q16_h128) == 32 + sizeof(int8_t) * QK_TRELLIS3, "wrong q16_h128 block size");
 +
++typedef struct {
++    float   d;                 // per-256-block activation scale (amax / 84.0f)
++    int32_t sum_q96;           // 96 * sum_{j=0..255} qs[j] for zero-overhead uint8 shift dot
++    int8_t  qs[QK_TRELLIS256]; // Block-256 Hadamard-rotated int8 activations in [-84, +84]
++    uint8_t pad[56];           // pad to 320B
++} block_q16_h256;
++static_assert(sizeof(block_q16_h256) == 320, "wrong q16_h256 block size");
++
  #define QK4_0 32
  typedef struct {
      ggml_half d;           // delta
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 21cd631..167375d 100644
+index 21cd631..15a3f8c 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
-@@ -4170,3 +4170,1807 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
+@@ -4170,3 +4170,1808 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
      ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
  #endif
  }
@@ -1876,11 +1903,1723 @@ index 21cd631..167375d 100644
 +    }
 +#endif
 +}
++#include "trellis256_x86.inc"
+diff --git a/ggml/src/ggml-cpu/arch/x86/trellis256_x86.inc b/ggml/src/ggml-cpu/arch/x86/trellis256_x86.inc
+new file mode 100644
+index 0000000..7e91f31
+--- /dev/null
++++ b/ggml/src/ggml-cpu/arch/x86/trellis256_x86.inc
+@@ -0,0 +1,1704 @@
++// ============================================================================
++// QK=256 Trellis kernels: TRELLIS25, TRELLIS35-256, Q16_H256
++// Included at the bottom of ggml/src/ggml-cpu/arch/x86/quants.c
++//
++// Binary spec:
++//   block_q16_h256 (320B): float d; int32_t sum_q96; int8_t qs[256]; uint8_t pad[56];
++//     orthonormal FWHT_256 (scale 0.0625f), qs in [-84,84], sum_q96 = 96 * sum(qs),
++//     sign(j) = (((uint32_t)(j + 1) * 0x9E3779B9u) >> 31) ? -1.0f : 1.0f.
++//   block_trellis25 (82B): ggml_half d; uint8_t qs[80];
++//     qs[0..63] = uint16_t lo[32]; qs[64..79] = uint8_t hi4[16];
++//     32 lanes x 4 steps x 5-bit syms x 2 weights/step (12-bit state, init 55).
++//   block_trellis35_256 (114B): ggml_half d; uint8_t qs[112];
++//     qs[0..63] = uint16_t lo[32]; qs[64..95] = uint8_t b2[32]; qs[96..111] = hi4[16];
++//     32 lanes x 4 steps x 7-bit syms x 2 weights/step (12-bit state, init 55).
++//   Both trellis formats: h = (uint16_t)(st * 0x9E37u); h ^= (h >> 7);
++//     wa = G[h&15] + G[(h>>8)&15] at index s*64 + l,
++//     wb = G[(h>>4)&15] + G[(h>>12)&15] at index s*64 + 32 + l.
++// ============================================================================
++
++#ifndef T256_QK
++#define T256_QK 256
++#endif
++
++void quantize_row_q16_h256(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
++void ggml_vec_dot_trellis25_q16_h256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++void ggml_vec_dot_trellis35_256_q16_h256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++void ggml_trellis25_sgemm_tile(int n, int64_t nrows, int64_t ncols, float * GGML_RESTRICT dst_base, int64_t dst_stride_f, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1_base, size_t row_size);
++void ggml_trellis25_sgemm_tile_ptrs(int n, int64_t nrows, int64_t ncols, float ** GGML_RESTRICT dst_ptrs, const char * GGML_RESTRICT src0_base, size_t nb01, const char ** GGML_RESTRICT src1_ptrs);
++void ggml_trellis35_256_sgemm_tile(int n, int64_t nrows, int64_t ncols, float * GGML_RESTRICT dst_base, int64_t dst_stride_f, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1_base, size_t row_size);
++void ggml_trellis35_256_sgemm_tile_ptrs(int n, int64_t nrows, int64_t ncols, float ** GGML_RESTRICT dst_ptrs, const char * GGML_RESTRICT src0_base, size_t nb01, const char ** GGML_RESTRICT src1_ptrs);
++
++static const int8_t T256_GAUSS_Q16[16] __attribute__((aligned(16))) = {
++    -47, -33, -25, -19, -14, -10, -6, -2,
++      2,   6,  10,  14,  19,  25, 33, 47
++};
++
++static inline float t256_sign(int j) {
++    return (((uint32_t)(j + 1) * 0x9E3779B9u) >> 31) ? -1.0f : 1.0f;
++}
++
++static inline void t256_fwht_scalar(float * a) {
++    for (int len = 1; len < 256; len <<= 1) {
++        for (int i = 0; i < 256; i += (len << 1)) {
++            for (int j = 0; j < len; j++) {
++                const float u = a[i + j];
++                const float v = a[i + j + len];
++                a[i + j]       = u + v;
++                a[i + j + len] = u - v;
++            }
++        }
++    }
++    for (int i = 0; i < 256; i++) a[i] *= 0.0625f;
++}
++
++#if defined(__AVX2__) || defined(__AVX512F__)
++static inline float t256_hsum_256(const __m256 x) {
++    __m128 res = _mm256_extractf128_ps(x, 1);
++    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
++    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
++    res = _mm_add_ss(res, _mm_movehdup_ps(res));
++    return _mm_cvtss_f32(res);
++}
++#endif
++
++#if defined(__AVX2__)
++static inline __m256i t256_decode_wa_256(__m256i h, __m256i gauss_lut, __m256i ones_u8, __m256i mask0f) {
++    return _mm256_maddubs_epi16(ones_u8, _mm256_shuffle_epi8(gauss_lut, _mm256_and_si256(h, mask0f)));
++}
++
++static inline __m256i t256_decode_wb_256(__m256i h, __m256i gauss_lut, __m256i ones_u8, __m256i mask0f) {
++    return _mm256_maddubs_epi16(ones_u8, _mm256_shuffle_epi8(gauss_lut, _mm256_and_si256(_mm256_srli_epi16(h, 4), mask0f)));
++}
++
++static inline void t256_t25_step_256(__m256i * st, __m256i sym,
++                                     __m256i gauss_lut, __m256i mult16, __m256i mask12,
++                                     __m256i mask0f, __m256i ones_u8,
++                                     __m256i * wa, __m256i * wb) {
++    *st = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi16(*st, 5), sym), mask12);
++    __m256i h = _mm256_mullo_epi16(*st, mult16);
++    h = _mm256_xor_si256(h, _mm256_srli_epi16(h, 7));
++    *wa = t256_decode_wa_256(h, gauss_lut, ones_u8, mask0f);
++    *wb = t256_decode_wb_256(h, gauss_lut, ones_u8, mask0f);
++}
++
++static inline void t256_t35_step_256(__m256i * st, __m256i sym,
++                                     __m256i gauss_lut, __m256i mult16, __m256i mask12,
++                                     __m256i mask0f, __m256i ones_u8,
++                                     __m256i * wa, __m256i * wb) {
++    *st = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi16(*st, 7), sym), mask12);
++    __m256i h = _mm256_mullo_epi16(*st, mult16);
++    h = _mm256_xor_si256(h, _mm256_srli_epi16(h, 7));
++    *wa = t256_decode_wa_256(h, gauss_lut, ones_u8, mask0f);
++    *wb = t256_decode_wb_256(h, gauss_lut, ones_u8, mask0f);
++}
++
++static inline __m128i t256_reduce4_epi32_256(__m256i v0, __m256i v1, __m256i v2, __m256i v3) {
++    __m256i p = _mm256_hadd_epi32(_mm256_hadd_epi32(v0, v1), _mm256_hadd_epi32(v2, v3));
++    return _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
++}
++#endif
++
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++static inline float t256_hsum_512(const __m512 x) {
++    __m256 lo = _mm512_castps512_ps256(x);
++    __m256 hi = _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(x), 1));
++    return t256_hsum_256(_mm256_add_ps(lo, hi));
++}
++
++static inline __m512i t256_decode_wa_512(__m512i h, __m512i gauss_lut, __m512i ones_u8, __m512i mask0f) {
++    return _mm512_maddubs_epi16(ones_u8, _mm512_shuffle_epi8(gauss_lut, _mm512_and_si512(h, mask0f)));
++}
++
++static inline __m512i t256_decode_wb_512(__m512i h, __m512i gauss_lut, __m512i ones_u8, __m512i mask0f) {
++    return _mm512_maddubs_epi16(ones_u8, _mm512_shuffle_epi8(gauss_lut, _mm512_and_si512(_mm512_srli_epi16(h, 4), mask0f)));
++}
++
++static inline void t256_t25_step_512(__m512i * st, __m512i sym,
++                                     __m512i gauss_lut, __m512i mult16, __m512i mask12,
++                                     __m512i mask0f, __m512i ones_u8,
++                                     __m512i * wa, __m512i * wb) {
++    *st = _mm512_and_si512(_mm512_or_si512(_mm512_slli_epi16(*st, 5), sym), mask12);
++    __m512i h = _mm512_mullo_epi16(*st, mult16);
++    h = _mm512_xor_si512(h, _mm512_srli_epi16(h, 7));
++    *wa = t256_decode_wa_512(h, gauss_lut, ones_u8, mask0f);
++    *wb = t256_decode_wb_512(h, gauss_lut, ones_u8, mask0f);
++}
++
++static inline void t256_t35_step_512(__m512i * st, __m512i sym,
++                                     __m512i gauss_lut, __m512i mult16, __m512i mask12,
++                                     __m512i mask0f, __m512i ones_u8,
++                                     __m512i * wa, __m512i * wb) {
++    *st = _mm512_and_si512(_mm512_or_si512(_mm512_slli_epi16(*st, 7), sym), mask12);
++    __m512i h = _mm512_mullo_epi16(*st, mult16);
++    h = _mm512_xor_si512(h, _mm512_srli_epi16(h, 7));
++    *wa = t256_decode_wa_512(h, gauss_lut, ones_u8, mask0f);
++    *wb = t256_decode_wb_512(h, gauss_lut, ones_u8, mask0f);
++}
++
++static inline __m128i t256_reduce4_epi32_512(__m512i v0, __m512i v1, __m512i v2, __m512i v3) {
++    __m256i s0 = _mm256_add_epi32(_mm512_castsi512_si256(v0), _mm512_extracti64x4_epi64(v0, 1));
++    __m256i s1 = _mm256_add_epi32(_mm512_castsi512_si256(v1), _mm512_extracti64x4_epi64(v1, 1));
++    __m256i s2 = _mm256_add_epi32(_mm512_castsi512_si256(v2), _mm512_extracti64x4_epi64(v2, 1));
++    __m256i s3 = _mm256_add_epi32(_mm512_castsi512_si256(v3), _mm512_extracti64x4_epi64(v3, 1));
++    __m256i p  = _mm256_hadd_epi32(_mm256_hadd_epi32(s0, s1), _mm256_hadd_epi32(s2, s3));
++    return _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
++}
++#endif
++
++// ============================================================================
++// quantize_row_q16_h256 (fast AVX-512 / AVX2 FWHT_256 + int8 quant + sum_q96)
++// ============================================================================
++void quantize_row_q16_h256(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
++    assert(k % T256_QK == 0);
++    block_q16_h256 * GGML_RESTRICT y = (block_q16_h256 *)vy;
++#if defined(__AVX512F__) && defined(__AVX512BW__)
++    static const int T256_IDX16[4][16] __attribute__((aligned(64))) = {
++        {  1,  0,  3,  2,  5,  4,  7,  6,  9,  8, 11, 10, 13, 12, 15, 14 },
++        {  2,  3,  0,  1,  6,  7,  4,  5, 10, 11,  8,  9, 14, 15, 12, 13 },
++        {  4,  5,  6,  7,  0,  1,  2,  3, 12, 13, 14, 15,  8,  9, 10, 11 },
++        {  8,  9, 10, 11, 12, 13, 14, 15,  0,  1,  2,  3,  4,  5,  6,  7 }
++    };
++    static const __mmask16 T256_K16[4] = { 0xAAAA, 0xCCCC, 0xF0F0, 0xFF00 };
++    const __m512i ksign   = _mm512_set1_epi32((int)0x9E3779B9u);
++    const __m512i topbit  = _mm512_set1_epi32((int)0x80000000u);
++    const __m512i step16  = _mm512_set1_epi32(16);
++    const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
++    const __m512  vscale  = _mm512_set1_ps(0.0625f);
++    const __m512  vmax_cl = _mm512_set1_ps(84.0f);
++    const __m512  vmin_cl = _mm512_set1_ps(-84.0f);
++    const int64_t nb = k / T256_QK;
++    for (int64_t b = 0; b < nb; b++) {
++        const float * xb = x + b * T256_QK;
++        float buf[256] __attribute__((aligned(64)));
++        __m512i idx = _mm512_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
++        for (int c = 0; c < 256; c += 16) {
++            __m512i mask = _mm512_and_si512(_mm512_mullo_epi32(idx, ksign), topbit);
++            __m512  v    = _mm512_loadu_ps(xb + c);
++            v = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(v), mask));
++            _mm512_store_ps(buf + c, v);
++            idx = _mm512_add_epi32(idx, step16);
++        }
++        for (int t = 0; t < 4; t++) {
++            const __m512i vidx = _mm512_load_si512((const void *)T256_IDX16[t]);
++            const __mmask16 kk = T256_K16[t];
++            for (int c = 0; c < 256; c += 16) {
++                __m512 vx = _mm512_load_ps(buf + c);
++                __m512 vp_y = _mm512_permutexvar_ps(vidx, vx);
++                __m512 vp = _mm512_add_ps(vx, vp_y);
++                _mm512_store_ps(buf + c, _mm512_mask_sub_ps(vp, kk, vp_y, vx));
++            }
++        }
++        for (int len = 16; len < 256; len <<= 1) {
++            for (int i = 0; i < 256; i += (len << 1)) {
++                for (int j = 0; j < len; j += 16) {
++                    __m512 u = _mm512_load_ps(buf + i + j);
++                    __m512 v = _mm512_load_ps(buf + i + j + len);
++                    _mm512_store_ps(buf + i + j, _mm512_add_ps(u, v));
++                    _mm512_store_ps(buf + i + j + len, _mm512_sub_ps(u, v));
++                }
++            }
++        }
++        __m512 am = _mm512_setzero_ps();
++        for (int c = 0; c < 256; c += 16) {
++            __m512 v = _mm512_mul_ps(_mm512_load_ps(buf + c), vscale);
++            _mm512_store_ps(buf + c, v);
++            __m512 av = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), absmask));
++            am = _mm512_max_ps(am, av);
++        }
++        const float amax = _mm512_reduce_max_ps(am);
++        const float d    = amax / 84.0f;
++        const float id   = (d > 0.0f) ? (1.0f / d) : 0.0f;
++        y[b].d = d;
++        const __m512 vid = _mm512_set1_ps(id);
++        __m512i sumv = _mm512_setzero_si512();
++        for (int c = 0; c < 256; c += 16) {
++            __m512 v = _mm512_mul_ps(_mm512_load_ps(buf + c), vid);
++            v = _mm512_min_ps(vmax_cl, _mm512_max_ps(vmin_cl, v));
++            __m512i iv = _mm512_cvtps_epi32(v);
++            sumv = _mm512_add_epi32(sumv, iv);
++            _mm_storeu_si128((__m128i *)(y[b].qs + c), _mm512_cvtepi32_epi8(iv));
++        }
++        y[b].sum_q96 = 96 * _mm512_reduce_add_epi32(sumv);
++        memset(y[b].pad, 0, sizeof(y[b].pad));
++    }
++#elif defined(__AVX2__)
++    static const int T256_IDX8[3][8] __attribute__((aligned(32))) = {
++        { 1, 0, 3, 2, 5, 4, 7, 6 },
++        { 2, 3, 0, 1, 6, 7, 4, 5 },
++        { 4, 5, 6, 7, 0, 1, 2, 3 }
++    };
++    static const float T256_SIGN8[3][8] __attribute__((aligned(32))) = {
++        {  0.0f, -0.0f,  0.0f, -0.0f,  0.0f, -0.0f,  0.0f, -0.0f },
++        {  0.0f,  0.0f, -0.0f, -0.0f,  0.0f,  0.0f, -0.0f, -0.0f },
++        {  0.0f,  0.0f,  0.0f,  0.0f, -0.0f, -0.0f, -0.0f, -0.0f }
++    };
++    const __m256i ksign   = _mm256_set1_epi32((int)0x9E3779B9u);
++    const __m256i topbit  = _mm256_set1_epi32((int)0x80000000u);
++    const __m256i step8   = _mm256_set1_epi32(8);
++    const __m256i absmask = _mm256_set1_epi32(0x7FFFFFFF);
++    const __m256i ones16  = _mm256_set1_epi16(1);
++    const __m256  vscale  = _mm256_set1_ps(0.0625f);
++    const __m256  vmax_cl = _mm256_set1_ps(84.0f);
++    const __m256  vmin_cl = _mm256_set1_ps(-84.0f);
++    const int64_t nb = k / T256_QK;
++    for (int64_t b = 0; b < nb; b++) {
++        const float * xb = x + b * T256_QK;
++        float buf[256] __attribute__((aligned(32)));
++        __m256i idx = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8);
++        for (int c = 0; c < 256; c += 8) {
++            __m256i mask = _mm256_and_si256(_mm256_mullo_epi32(idx, ksign), topbit);
++            __m256  v    = _mm256_loadu_ps(xb + c);
++            v = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_castps_si256(v), mask));
++            _mm256_store_ps(buf + c, v);
++            idx = _mm256_add_epi32(idx, step8);
++        }
++        for (int t = 0; t < 3; t++) {
++            const __m256i vidx = _mm256_load_si256((const __m256i *)T256_IDX8[t]);
++            const __m256  sgn  = _mm256_load_ps(T256_SIGN8[t]);
++            for (int c = 0; c < 256; c += 8) {
++                __m256 vx = _mm256_load_ps(buf + c);
++                __m256 vp_y = _mm256_permutevar8x32_ps(vx, vidx);
++                __m256 vp = _mm256_add_ps(vx, vp_y);
++                __m256 vm = _mm256_sub_ps(vp_y, vx);
++                _mm256_store_ps(buf + c, _mm256_blendv_ps(vp, vm, sgn));
++            }
++        }
++        for (int len = 8; len < 256; len <<= 1) {
++            for (int i = 0; i < 256; i += (len << 1)) {
++                for (int j = 0; j < len; j += 8) {
++                    __m256 u = _mm256_load_ps(buf + i + j);
++                    __m256 v = _mm256_load_ps(buf + i + j + len);
++                    _mm256_store_ps(buf + i + j, _mm256_add_ps(u, v));
++                    _mm256_store_ps(buf + i + j + len, _mm256_sub_ps(u, v));
++                }
++            }
++        }
++        __m256 am = _mm256_setzero_ps();
++        for (int c = 0; c < 256; c += 8) {
++            __m256 v = _mm256_mul_ps(_mm256_load_ps(buf + c), vscale);
++            _mm256_store_ps(buf + c, v);
++            __m256 av = _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(v), absmask));
++            am = _mm256_max_ps(am, av);
++        }
++        __m128 lo = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
++        lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
++        lo = _mm_max_ss(lo, _mm_shuffle_ps(lo, lo, 1));
++        const float amax = _mm_cvtss_f32(lo);
++        const float d    = amax / 84.0f;
++        const float id   = (d > 0.0f) ? (1.0f / d) : 0.0f;
++        y[b].d = d;
++        const __m256 vid = _mm256_set1_ps(id);
++        __m256i sum16 = _mm256_setzero_si256();
++        for (int j = 0; j < 8; j++) {
++            __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(vmax_cl, _mm256_max_ps(vmin_cl, _mm256_mul_ps(_mm256_load_ps(buf + j * 32 +  0), vid))));
++            __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(vmax_cl, _mm256_max_ps(vmin_cl, _mm256_mul_ps(_mm256_load_ps(buf + j * 32 +  8), vid))));
++            __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(vmax_cl, _mm256_max_ps(vmin_cl, _mm256_mul_ps(_mm256_load_ps(buf + j * 32 + 16), vid))));
++            __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(vmax_cl, _mm256_max_ps(vmin_cl, _mm256_mul_ps(_mm256_load_ps(buf + j * 32 + 24), vid))));
++            __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
++            __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
++            sum16 = _mm256_add_epi16(sum16, _mm256_add_epi16(p01, p23));
++            __m256i qb = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
++            _mm256_storeu_si256((__m256i *)(y[b].qs + j * 32), qb);
++        }
++        __m256i s32 = _mm256_madd_epi16(sum16, ones16);
++        __m128i s_lo = _mm_add_epi32(_mm256_castsi256_si128(s32), _mm256_extracti128_si256(s32, 1));
++        s_lo = _mm_add_epi32(s_lo, _mm_shuffle_epi32(s_lo, 0x4E));
++        s_lo = _mm_add_epi32(s_lo, _mm_shuffle_epi32(s_lo, 0xB1));
++        y[b].sum_q96 = 96 * _mm_cvtsi128_si32(s_lo);
++        memset(y[b].pad, 0, sizeof(y[b].pad));
++    }
++#else
++    float buf[256];
++    const int64_t nb = k / T256_QK;
++    for (int64_t b = 0; b < nb; b++) {
++        const float * xb = x + b * T256_QK;
++        for (int j = 0; j < 256; j++) buf[j] = xb[j] * t256_sign(j);
++        t256_fwht_scalar(buf);
++        float amax = 0.0f;
++        for (int j = 0; j < 256; j++) {
++            const float a = fabsf(buf[j]);
++            if (a > amax) amax = a;
++        }
++        const float d  = amax / 84.0f;
++        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
++        y[b].d = d;
++        int32_t sumq = 0;
++        for (int j = 0; j < 256; j++) {
++            int v = (int)lrintf(buf[j] * id);
++            if (v >  84) v =  84;
++            if (v < -84) v = -84;
++            y[b].qs[j] = (int8_t)v;
++            sumq += v;
++        }
++        y[b].sum_q96 = 96 * sumq;
++        memset(y[b].pad, 0, sizeof(y[b].pad));
++    }
++#endif
++}
++
++// ============================================================================
++// TRELLIS25 GEMV (32 lanes, 4 steps, 5-bit syms, 82B/256w)
++// ============================================================================
++void ggml_vec_dot_trellis25_q16_h256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    assert(n % T256_QK == 0);
++    assert(nrc == 1);
++    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
++
++    const block_trellis25 * GGML_RESTRICT x = (const block_trellis25 *)vx;
++    const block_q16_h256  * GGML_RESTRICT y = (const block_q16_h256  *)vy;
++    const int nb = n / T256_QK;
++
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++    const __m512i gauss_lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m512i mult16    = _mm512_set1_epi16((short)0x9E37);
++    const __m512i mask12    = _mm512_set1_epi16(0x0FFF);
++    const __m512i mask0f    = _mm512_set1_epi8(0x0F);
++    const __m512i mask1f    = _mm512_set1_epi16(0x1F);
++    const __m512i ones_u8   = _mm512_set1_epi8(1);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++    __m512i st = _mm512_set1_epi16(55);
++    __m512  sum = _mm512_setzero_ps();
++#define T256_T25_GEMV_STEP_512(SYM, OFF) do { \
++    __m512i wa, wb; \
++    t256_t25_step_512(&st, (SYM), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa, &wb); \
++    acc = _mm512_dpwssd_epi32(acc, wa, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(q + (OFF))))); \
++    acc = _mm512_dpwssd_epi32(acc, wb, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(q + (OFF) + 32)))); \
++} while (0)
++    for (int i = 0; i < nb; i++) {
++        const uint8_t * p = x[i].qs;
++        const int8_t  * q = y[i].qs;
++        _mm_prefetch((const char *)(x + i + 2), _MM_HINT_T0);
++        __m512i lo = _mm512_loadu_si512((const void *)(p + 0));
++        __m128i b8 = _mm_loadu_si128((const __m128i *)(p + 64));
++        __m256i u8 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b8, m0f_128)),
++                                             _mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128), 1);
++        __m512i hi = _mm512_cvtepu8_epi16(u8);
++        __m512i acc = _mm512_setzero_si512();
++        T256_T25_GEMV_STEP_512(_mm512_and_si512(lo, mask1f), 0);
++        T256_T25_GEMV_STEP_512(_mm512_and_si512(_mm512_srli_epi16(lo, 5), mask1f), 64);
++        T256_T25_GEMV_STEP_512(_mm512_and_si512(_mm512_srli_epi16(lo, 10), mask1f), 128);
++        T256_T25_GEMV_STEP_512(_mm512_and_si512(_mm512_or_si512(_mm512_srli_epi16(lo, 15), _mm512_slli_epi16(hi, 1)), mask1f), 192);
++        const __m512 d = _mm512_set1_ps(_cvtsh_ss(x[i].d) * y[i].d);
++        sum = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(acc), sum);
++    }
++#undef T256_T25_GEMV_STEP_512
++    *s = t256_hsum_512(sum);
++#elif defined(__AVX2__)
++    const __m256i gauss_lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m256i mult16    = _mm256_set1_epi16((short)0x9E37);
++    const __m256i mask12    = _mm256_set1_epi16(0x0FFF);
++    const __m256i mask0f    = _mm256_set1_epi8(0x0F);
++    const __m256i mask1f    = _mm256_set1_epi16(0x1F);
++    const __m256i ones_u8   = _mm256_set1_epi8(1);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++    __m256i st0 = _mm256_set1_epi16(55);
++    __m256i st1 = _mm256_set1_epi16(55);
++    __m256  sum = _mm256_setzero_ps();
++#define T256_T25_GEMV_STEP_256(ST, SYM, OFF, QOFF) do { \
++        __m256i wa, wb; \
++        t256_t25_step_256(&(ST), (SYM), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa, &wb); \
++        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(wa, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(q + (OFF) + (QOFF)))))); \
++        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(wb, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(q + (OFF) + (QOFF) + 32))))); \
++        __asm__ volatile("" : "+x"(acc)); \
++    } while (0)
++    for (int i = 0; i < nb; i++) {
++        const uint8_t * p = x[i].qs;
++        const int8_t  * q = y[i].qs;
++        _mm_prefetch((const char *)(x + i + 2), _MM_HINT_T0);
++        __m256i acc = _mm256_setzero_si256();
++        __m256i lo0 = _mm256_loadu_si256((const __m256i *)(p + 0));
++        __m256i lo1 = _mm256_loadu_si256((const __m256i *)(p + 32));
++        T256_T25_GEMV_STEP_256(st0, _mm256_and_si256(lo0, mask1f), 0, 0);
++        T256_T25_GEMV_STEP_256(st1, _mm256_and_si256(lo1, mask1f), 0, 16);
++        T256_T25_GEMV_STEP_256(st0, _mm256_and_si256(_mm256_srli_epi16(lo0, 5), mask1f), 64, 0);
++        T256_T25_GEMV_STEP_256(st1, _mm256_and_si256(_mm256_srli_epi16(lo1, 5), mask1f), 64, 16);
++        T256_T25_GEMV_STEP_256(st0, _mm256_and_si256(_mm256_srli_epi16(lo0, 10), mask1f), 128, 0);
++        T256_T25_GEMV_STEP_256(st1, _mm256_and_si256(_mm256_srli_epi16(lo1, 10), mask1f), 128, 16);
++        __m128i b8 = _mm_loadu_si128((const __m128i *)(p + 64));
++        __m256i hi0 = _mm256_cvtepu8_epi16(_mm_and_si128(b8, m0f_128));
++        __m256i hi1 = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128));
++        T256_T25_GEMV_STEP_256(st0, _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo0, 15), _mm256_slli_epi16(hi0, 1)), mask1f), 192, 0);
++        T256_T25_GEMV_STEP_256(st1, _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo1, 15), _mm256_slli_epi16(hi1, 1)), mask1f), 192, 16);
++        const __m256 d = _mm256_set1_ps(_cvtsh_ss(x[i].d) * y[i].d);
++        sum = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(acc), sum);
++    }
++#undef T256_T25_GEMV_STEP_256
++    *s = t256_hsum_256(sum);
++#else
++    uint16_t st[32];
++    for (int l = 0; l < 32; l++) st[l] = 55;
++    float sumf = 0.0f;
++    for (int i = 0; i < nb; i++) {
++        int32_t acc = 0;
++        const uint8_t * qs = x[i].qs;
++        const int8_t  * q  = y[i].qs;
++        for (int l = 0; l < 32; l++) {
++            const uint16_t lo  = (uint16_t)qs[2 * l] | ((uint16_t)qs[2 * l + 1] << 8);
++            const uint16_t hi4 = (l < 16) ? (uint16_t)(qs[64 + l] & 0x0Fu) : (uint16_t)(qs[64 + l - 16] >> 4);
++            const uint16_t syms[4] = {
++                (uint16_t)(lo & 0x1Fu),
++                (uint16_t)((lo >> 5) & 0x1Fu),
++                (uint16_t)((lo >> 10) & 0x1Fu),
++                (uint16_t)(((lo >> 15) | (hi4 << 1)) & 0x1Fu)
++            };
++            for (int s0 = 0; s0 < 4; s0++) {
++                st[l] = (uint16_t)(((st[l] << 5) | syms[s0]) & 0x0FFFu);
++                uint16_t h = (uint16_t)(st[l] * 0x9E37u);
++                h ^= (uint16_t)(h >> 7);
++                const int wa = T256_GAUSS_Q16[h & 0x0Fu] + T256_GAUSS_Q16[(h >> 8) & 0x0Fu];
++                const int wb = T256_GAUSS_Q16[(h >> 4) & 0x0Fu] + T256_GAUSS_Q16[(h >> 12) & 0x0Fu];
++                acc += wa * (int)q[s0 * 64 + l] + wb * (int)q[s0 * 64 + 32 + l];
++            }
++        }
++        sumf += GGML_FP16_TO_FP32(x[i].d) * y[i].d * (float)acc;
++    }
++    *s = sumf;
++#endif
++}
++
++// ============================================================================
++// TRELLIS35-256 GEMV (32 lanes, 4 steps, 7-bit syms, 114B/256w)
++// ============================================================================
++void ggml_vec_dot_trellis35_256_q16_h256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    assert(n % T256_QK == 0);
++    assert(nrc == 1);
++    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
++
++    const block_trellis35_256 * GGML_RESTRICT x = (const block_trellis35_256 *)vx;
++    const block_q16_h256      * GGML_RESTRICT y = (const block_q16_h256      *)vy;
++    const int nb = n / T256_QK;
++
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++    const __m512i gauss_lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m512i mult16    = _mm512_set1_epi16((short)0x9E37);
++    const __m512i mask12    = _mm512_set1_epi16(0x0FFF);
++    const __m512i mask0f    = _mm512_set1_epi8(0x0F);
++    const __m512i mask7f    = _mm512_set1_epi16(0x7F);
++    const __m512i ones_u8   = _mm512_set1_epi8(1);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++    __m512i st = _mm512_set1_epi16(55);
++    __m512  sum = _mm512_setzero_ps();
++#define T256_T35_GEMV_STEP_512(SYM, OFF) do { \
++    __m512i wa, wb; \
++    t256_t35_step_512(&st, (SYM), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa, &wb); \
++    acc = _mm512_dpwssd_epi32(acc, wa, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(q + (OFF))))); \
++    acc = _mm512_dpwssd_epi32(acc, wb, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(q + (OFF) + 32)))); \
++} while (0)
++    for (int i = 0; i < nb; i++) {
++        const uint8_t * p = x[i].qs;
++        const int8_t  * q = y[i].qs;
++        _mm_prefetch((const char *)(x + i + 2), _MM_HINT_T0);
++        __m512i lo = _mm512_loadu_si512((const void *)(p + 0));
++        __m512i b2 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(p + 64)));
++        __m128i b8 = _mm_loadu_si128((const __m128i *)(p + 96));
++        __m256i u8 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b8, m0f_128)),
++                                             _mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128), 1);
++        __m512i hi = _mm512_cvtepu8_epi16(u8);
++        __m512i acc = _mm512_setzero_si512();
++        T256_T35_GEMV_STEP_512(_mm512_and_si512(lo, mask7f), 0);
++        T256_T35_GEMV_STEP_512(_mm512_and_si512(_mm512_srli_epi16(lo, 7), mask7f), 64);
++        T256_T35_GEMV_STEP_512(_mm512_and_si512(_mm512_or_si512(_mm512_srli_epi16(lo, 14), _mm512_slli_epi16(b2, 2)), mask7f), 128);
++        T256_T35_GEMV_STEP_512(_mm512_and_si512(_mm512_or_si512(_mm512_srli_epi16(b2, 5), _mm512_slli_epi16(hi, 3)), mask7f), 192);
++        const __m512 d = _mm512_set1_ps(_cvtsh_ss(x[i].d) * y[i].d);
++        sum = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(acc), sum);
++    }
++#undef T256_T35_GEMV_STEP_512
++    *s = t256_hsum_512(sum);
++#elif defined(__AVX2__)
++    const __m256i gauss_lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m256i mult16    = _mm256_set1_epi16((short)0x9E37);
++    const __m256i mask12    = _mm256_set1_epi16(0x0FFF);
++    const __m256i mask0f    = _mm256_set1_epi8(0x0F);
++    const __m256i mask7f    = _mm256_set1_epi16(0x7F);
++    const __m256i ones_u8   = _mm256_set1_epi8(1);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++    __m256i st0 = _mm256_set1_epi16(55);
++    __m256i st1 = _mm256_set1_epi16(55);
++    __m256  sum = _mm256_setzero_ps();
++#define T256_T35_GEMV_STEP_256(ST, SYM, OFF, QOFF) do { \
++        __m256i wa, wb; \
++        t256_t35_step_256(&(ST), (SYM), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa, &wb); \
++        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(wa, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(q + (OFF) + (QOFF)))))); \
++        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(wb, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(q + (OFF) + (QOFF) + 32))))); \
++        __asm__ volatile("" : "+x"(acc)); \
++    } while (0)
++    for (int i = 0; i < nb; i++) {
++        const uint8_t * p = x[i].qs;
++        const int8_t  * q = y[i].qs;
++        _mm_prefetch((const char *)(x + i + 2), _MM_HINT_T0);
++        __m256i acc = _mm256_setzero_si256();
++        __m256i lo0  = _mm256_loadu_si256((const __m256i *)(p + 0));
++        __m256i lo1  = _mm256_loadu_si256((const __m256i *)(p + 32));
++        T256_T35_GEMV_STEP_256(st0, _mm256_and_si256(lo0, mask7f), 0, 0);
++        T256_T35_GEMV_STEP_256(st1, _mm256_and_si256(lo1, mask7f), 0, 16);
++        T256_T35_GEMV_STEP_256(st0, _mm256_and_si256(_mm256_srli_epi16(lo0, 7), mask7f), 64, 0);
++        T256_T35_GEMV_STEP_256(st1, _mm256_and_si256(_mm256_srli_epi16(lo1, 7), mask7f), 64, 16);
++        T256_T35_GEMV_STEP_256(st0, _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo0, 14), _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(p + 64))), 2)), mask7f), 128, 0);
++        T256_T35_GEMV_STEP_256(st1, _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo1, 14), _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(p + 80))), 2)), mask7f), 128, 16);
++        __m128i b8 = _mm_loadu_si128((const __m128i *)(p + 96));
++        {
++            __m256i b2 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(p + 64)));
++            __m256i hi = _mm256_cvtepu8_epi16(_mm_and_si128(b8, m0f_128));
++            T256_T35_GEMV_STEP_256(st0, _mm256_or_si256(_mm256_srli_epi16(b2, 5), _mm256_slli_epi16(hi, 3)), 192, 0);
++        }
++        {
++            __m256i b2 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(p + 80)));
++            __m256i hi = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128));
++            T256_T35_GEMV_STEP_256(st1, _mm256_or_si256(_mm256_srli_epi16(b2, 5), _mm256_slli_epi16(hi, 3)), 192, 16);
++        }
++        const __m256 d = _mm256_set1_ps(_cvtsh_ss(x[i].d) * y[i].d);
++        sum = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(acc), sum);
++    }
++#undef T256_T35_GEMV_STEP_256
++    *s = t256_hsum_256(sum);
++#else
++    uint16_t st[32];
++    for (int l = 0; l < 32; l++) st[l] = 55;
++    float sumf = 0.0f;
++    for (int i = 0; i < nb; i++) {
++        int32_t acc = 0;
++        const uint8_t * qs = x[i].qs;
++        const int8_t  * q  = y[i].qs;
++        for (int l = 0; l < 32; l++) {
++            const uint16_t lo  = (uint16_t)qs[2 * l] | ((uint16_t)qs[2 * l + 1] << 8);
++            const uint16_t b2  = (uint16_t)qs[64 + l];
++            const uint16_t hi4 = (l < 16) ? (uint16_t)(qs[96 + l] & 0x0Fu) : (uint16_t)(qs[96 + l - 16] >> 4);
++            const uint16_t syms[4] = {
++                (uint16_t)(lo & 0x7Fu),
++                (uint16_t)((lo >> 7) & 0x7Fu),
++                (uint16_t)(((lo >> 14) | (b2 << 2)) & 0x7Fu),
++                (uint16_t)(((b2 >> 5) | (hi4 << 3)) & 0x7Fu)
++            };
++            for (int s0 = 0; s0 < 4; s0++) {
++                st[l] = (uint16_t)(((st[l] << 7) | syms[s0]) & 0x0FFFu);
++                uint16_t h = (uint16_t)(st[l] * 0x9E37u);
++                h ^= (uint16_t)(h >> 7);
++                const int wa = T256_GAUSS_Q16[h & 0x0Fu] + T256_GAUSS_Q16[(h >> 8) & 0x0Fu];
++                const int wb = T256_GAUSS_Q16[(h >> 4) & 0x0Fu] + T256_GAUSS_Q16[(h >> 12) & 0x0Fu];
++                acc += wa * (int)q[s0 * 64 + l] + wb * (int)q[s0 * 64 + 32 + l];
++            }
++        }
++        sumf += GGML_FP16_TO_FP32(x[i].d) * y[i].d * (float)acc;
++    }
++    *s = sumf;
++#endif
++}
++
++// ============================================================================
++// SGEMM decode helpers (row -> 256 uint8 = w + 96, per block, carrying state)
++// ============================================================================
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++static inline __m512i t256_t25_decode_row_u8_512(
++    const block_trellis25 * GGML_RESTRICT x, int tb, __m512i st,
++    uint8_t * GGML_RESTRICT u_out, float * GGML_RESTRICT d_out) {
++    const __m512i gauss_lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m512i mult16    = _mm512_set1_epi16((short)0x9E37);
++    const __m512i mask12    = _mm512_set1_epi16(0x0FFF);
++    const __m512i mask0f    = _mm512_set1_epi8(0x0F);
++    const __m512i mask1f    = _mm512_set1_epi16(0x1F);
++    const __m512i ones_u8   = _mm512_set1_epi8(1);
++    const __m512i bias96    = _mm512_set1_epi16(96);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++#define T256_T25_DEC_512(SYM, OFF) do { \
++    __m512i wa, wb; \
++    t256_t25_step_512(&st, (SYM), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa, &wb); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF)),      _mm512_cvtusepi16_epi8(_mm512_add_epi16(wa, bias96))); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF) + 32), _mm512_cvtusepi16_epi8(_mm512_add_epi16(wb, bias96))); \
++} while (0)
++    for (int i = 0; i < tb; i++) {
++        const uint8_t * p = x[i].qs;
++        d_out[i] = _cvtsh_ss(x[i].d);
++        __m512i lo = _mm512_loadu_si512((const void *)(p + 0));
++        __m128i b8 = _mm_loadu_si128((const __m128i *)(p + 64));
++        __m256i u8 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b8, m0f_128)),
++                                             _mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128), 1);
++        __m512i hi = _mm512_cvtepu8_epi16(u8);
++        T256_T25_DEC_512(_mm512_and_si512(lo, mask1f), 0);
++        T256_T25_DEC_512(_mm512_and_si512(_mm512_srli_epi16(lo, 5), mask1f), 64);
++        T256_T25_DEC_512(_mm512_and_si512(_mm512_srli_epi16(lo, 10), mask1f), 128);
++        T256_T25_DEC_512(_mm512_and_si512(_mm512_or_si512(_mm512_srli_epi16(lo, 15), _mm512_slli_epi16(hi, 1)), mask1f), 192);
++    }
++#undef T256_T25_DEC_512
++    return st;
++}
++
++static inline __m512i t256_t35_256_decode_row_u8_512(
++    const block_trellis35_256 * GGML_RESTRICT x, int tb, __m512i st,
++    uint8_t * GGML_RESTRICT u_out, float * GGML_RESTRICT d_out) {
++    const __m512i gauss_lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m512i mult16    = _mm512_set1_epi16((short)0x9E37);
++    const __m512i mask12    = _mm512_set1_epi16(0x0FFF);
++    const __m512i mask0f    = _mm512_set1_epi8(0x0F);
++    const __m512i mask7f    = _mm512_set1_epi16(0x7F);
++    const __m512i ones_u8   = _mm512_set1_epi8(1);
++    const __m512i bias96    = _mm512_set1_epi16(96);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++#define T256_T35_DEC_512(SYM, OFF) do { \
++    __m512i wa, wb; \
++    t256_t35_step_512(&st, (SYM), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa, &wb); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF)),      _mm512_cvtusepi16_epi8(_mm512_add_epi16(wa, bias96))); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF) + 32), _mm512_cvtusepi16_epi8(_mm512_add_epi16(wb, bias96))); \
++} while (0)
++    for (int i = 0; i < tb; i++) {
++        const uint8_t * p = x[i].qs;
++        d_out[i] = _cvtsh_ss(x[i].d);
++        __m512i lo = _mm512_loadu_si512((const void *)(p + 0));
++        __m512i b2 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(p + 64)));
++        __m128i b8 = _mm_loadu_si128((const __m128i *)(p + 96));
++        __m256i u8 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b8, m0f_128)),
++                                             _mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128), 1);
++        __m512i hi = _mm512_cvtepu8_epi16(u8);
++        T256_T35_DEC_512(_mm512_and_si512(lo, mask7f), 0);
++        T256_T35_DEC_512(_mm512_and_si512(_mm512_srli_epi16(lo, 7), mask7f), 64);
++        T256_T35_DEC_512(_mm512_and_si512(_mm512_or_si512(_mm512_srli_epi16(lo, 14), _mm512_slli_epi16(b2, 2)), mask7f), 128);
++        T256_T35_DEC_512(_mm512_and_si512(_mm512_or_si512(_mm512_srli_epi16(b2, 5), _mm512_slli_epi16(hi, 3)), mask7f), 192);
++    }
++#undef T256_T35_DEC_512
++    return st;
++}
++
++#define T256_REDUCE4_512(SC, V0, V1, V2, V3, DX4, DY, BQ) do { \
++    const __m128i _t256_s4 = _mm_sub_epi32(t256_reduce4_epi32_512((V0), (V1), (V2), (V3)), _mm_set1_epi32(BQ)); \
++    (SC) = _mm_fmadd_ps(_mm_mul_ps((DX4), _mm_set1_ps(DY)), _mm_cvtepi32_ps(_t256_s4), (SC)); \
++} while (0)
++#endif
++
++#if defined(__AVX2__)
++static inline void t256_t25_decode_row_u8_avx2(
++    const block_trellis25 * GGML_RESTRICT x, int tb,
++    __m256i * GGML_RESTRICT st0, __m256i * GGML_RESTRICT st1,
++    uint8_t * GGML_RESTRICT u_out, float * GGML_RESTRICT d_out) {
++    const __m256i gauss_lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m256i mult16    = _mm256_set1_epi16((short)0x9E37);
++    const __m256i mask12    = _mm256_set1_epi16(0x0FFF);
++    const __m256i mask0f    = _mm256_set1_epi8(0x0F);
++    const __m256i mask1f    = _mm256_set1_epi16(0x1F);
++    const __m256i ones_u8   = _mm256_set1_epi8(1);
++    const __m256i bias96    = _mm256_set1_epi16(96);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++#define T256_T25_DEC_AVX2(SYM0, SYM1, OFF) do { \
++    __m256i wa0, wb0, wa1, wb1; \
++    t256_t25_step_256(st0, (SYM0), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa0, &wb0); \
++    t256_t25_step_256(st1, (SYM1), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa1, &wb1); \
++    __m256i pa = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_add_epi16(wa0, bias96), _mm256_add_epi16(wa1, bias96)), 0xD8); \
++    __m256i pb = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_add_epi16(wb0, bias96), _mm256_add_epi16(wb1, bias96)), 0xD8); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF)),      pa); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF) + 32), pb); \
++} while (0)
++    for (int i = 0; i < tb; i++) {
++        const uint8_t * p = x[i].qs;
++        d_out[i] = _cvtsh_ss(x[i].d);
++        __m256i lo0 = _mm256_loadu_si256((const __m256i *)(p + 0));
++        __m256i lo1 = _mm256_loadu_si256((const __m256i *)(p + 32));
++        __m128i b8  = _mm_loadu_si128((const __m128i *)(p + 64));
++        __m256i hi0 = _mm256_cvtepu8_epi16(_mm_and_si128(b8, m0f_128));
++        __m256i hi1 = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128));
++        T256_T25_DEC_AVX2(_mm256_and_si256(lo0, mask1f), _mm256_and_si256(lo1, mask1f), 0);
++        T256_T25_DEC_AVX2(_mm256_and_si256(_mm256_srli_epi16(lo0, 5), mask1f), _mm256_and_si256(_mm256_srli_epi16(lo1, 5), mask1f), 64);
++        T256_T25_DEC_AVX2(_mm256_and_si256(_mm256_srli_epi16(lo0, 10), mask1f), _mm256_and_si256(_mm256_srli_epi16(lo1, 10), mask1f), 128);
++        T256_T25_DEC_AVX2(_mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo0, 15), _mm256_slli_epi16(hi0, 1)), mask1f),
++                          _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo1, 15), _mm256_slli_epi16(hi1, 1)), mask1f), 192);
++    }
++#undef T256_T25_DEC_AVX2
++}
++
++static inline void t256_t35_256_decode_row_u8_avx2(
++    const block_trellis35_256 * GGML_RESTRICT x, int tb,
++    __m256i * GGML_RESTRICT st0, __m256i * GGML_RESTRICT st1,
++    uint8_t * GGML_RESTRICT u_out, float * GGML_RESTRICT d_out) {
++    const __m256i gauss_lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)T256_GAUSS_Q16));
++    const __m256i mult16    = _mm256_set1_epi16((short)0x9E37);
++    const __m256i mask12    = _mm256_set1_epi16(0x0FFF);
++    const __m256i mask0f    = _mm256_set1_epi8(0x0F);
++    const __m256i mask7f    = _mm256_set1_epi16(0x7F);
++    const __m256i ones_u8   = _mm256_set1_epi8(1);
++    const __m256i bias96    = _mm256_set1_epi16(96);
++    const __m128i m0f_128   = _mm_set1_epi8(0x0F);
++#define T256_T35_DEC_AVX2(SYM0, SYM1, OFF) do { \
++    __m256i wa0, wb0, wa1, wb1; \
++    t256_t35_step_256(st0, (SYM0), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa0, &wb0); \
++    t256_t35_step_256(st1, (SYM1), gauss_lut, mult16, mask12, mask0f, ones_u8, &wa1, &wb1); \
++    __m256i pa = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_add_epi16(wa0, bias96), _mm256_add_epi16(wa1, bias96)), 0xD8); \
++    __m256i pb = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_add_epi16(wb0, bias96), _mm256_add_epi16(wb1, bias96)), 0xD8); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF)),      pa); \
++    _mm256_store_si256((__m256i *)(u_out + i * 256 + (OFF) + 32), pb); \
++} while (0)
++    for (int i = 0; i < tb; i++) {
++        const uint8_t * p = x[i].qs;
++        d_out[i] = _cvtsh_ss(x[i].d);
++        __m256i lo0  = _mm256_loadu_si256((const __m256i *)(p + 0));
++        __m256i lo1  = _mm256_loadu_si256((const __m256i *)(p + 32));
++        __m256i b2_0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(p + 64)));
++        __m256i b2_1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(p + 80)));
++        __m128i b8   = _mm_loadu_si128((const __m128i *)(p + 96));
++        __m256i hi0  = _mm256_cvtepu8_epi16(_mm_and_si128(b8, m0f_128));
++        __m256i hi1  = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(b8, 4), m0f_128));
++        T256_T35_DEC_AVX2(_mm256_and_si256(lo0, mask7f), _mm256_and_si256(lo1, mask7f), 0);
++        T256_T35_DEC_AVX2(_mm256_and_si256(_mm256_srli_epi16(lo0, 7), mask7f), _mm256_and_si256(_mm256_srli_epi16(lo1, 7), mask7f), 64);
++        T256_T35_DEC_AVX2(_mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo0, 14), _mm256_slli_epi16(b2_0, 2)), mask7f),
++                          _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(lo1, 14), _mm256_slli_epi16(b2_1, 2)), mask7f), 128);
++        T256_T35_DEC_AVX2(_mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(b2_0, 5), _mm256_slli_epi16(hi0, 3)), mask7f),
++                          _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi16(b2_1, 5), _mm256_slli_epi16(hi1, 3)), mask7f), 192);
++    }
++#undef T256_T35_DEC_AVX2
++}
++
++#define T256_REDUCE4_256(SC, V0, V1, V2, V3, DX4, DY, BQ) do { \
++    const __m128i _t256_s4 = _mm_sub_epi32(t256_reduce4_epi32_256((V0), (V1), (V2), (V3)), _mm_set1_epi32(BQ)); \
++    (SC) = _mm_fmadd_ps(_mm_mul_ps((DX4), _mm_set1_ps(DY)), _mm_cvtepi32_ps(_t256_s4), (SC)); \
++} while (0)
++#endif
++
++// ============================================================================
++// TRELLIS25 L1-tiled int8 SGEMM (4 rows x 6 cols AVX-512 VNNI / 4x3 AVX2)
++// ============================================================================
++void ggml_trellis25_sgemm_tile(
++    int n, int64_t nrows, int64_t ncols,
++    float * GGML_RESTRICT dst_base, int64_t dst_stride_f,
++    const char * GGML_RESTRICT src0_base, size_t nb01,
++    const char * GGML_RESTRICT src1_base, size_t row_size) {
++    assert(n % T256_QK == 0);
++    const int nb = n / T256_QK;
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(64)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(64)));
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_base + c * dst_stride_f + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis25 * x0 = (const block_trellis25 *)(src0_base + (r + 0) * nb01);
++        const block_trellis25 * x1 = (const block_trellis25 *)(src0_base + (r + 1) * nb01);
++        const block_trellis25 * x2 = (const block_trellis25 *)(src0_base + (r + 2) * nb01);
++        const block_trellis25 * x3 = (const block_trellis25 *)(src0_base + (r + 3) * nb01);
++
++        __m512i st0 = _mm512_set1_epi16(55);
++        __m512i st1 = _mm512_set1_epi16(55);
++        __m512i st2 = _mm512_set1_epi16(55);
++        __m512i st3 = _mm512_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            st0 = t256_t25_decode_row_u8_512(x0 + b0, tb, st0, u_buf[0], d_buf[0]);
++            st1 = t256_t25_decode_row_u8_512(x1 + b0, tb, st1, u_buf[1], d_buf[1]);
++            st2 = t256_t25_decode_row_u8_512(x2 + b0, tb, st2, u_buf[2], d_buf[2]);
++            st3 = t256_t25_decode_row_u8_512(x3 + b0, tb, st3, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 6 <= ncols; c += 6) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + (c + 0) * row_size) + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)(src1_base + (c + 1) * row_size) + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)(src1_base + (c + 2) * row_size) + b0;
++                const block_q16_h256 * y3 = (const block_q16_h256 *)(src1_base + (c + 3) * row_size) + b0;
++                const block_q16_h256 * y4 = (const block_q16_h256 *)(src1_base + (c + 4) * row_size) + b0;
++                const block_q16_h256 * y5 = (const block_q16_h256 *)(src1_base + (c + 5) * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                __m128 sc3 = _mm_setzero_ps(), sc4 = _mm_setzero_ps(), sc5 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256;
++                    const uint8_t * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256;
++                    const uint8_t * u3 = u_buf[3] + b * 256;
++                    const int8_t * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    const int8_t * q3 = y3[b].qs, * q4 = y4[b].qs, * q5 = y5[b].qs;
++                    __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512();
++                    __m512i a03 = _mm512_setzero_si512(), a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512();
++                    __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(), a12 = _mm512_setzero_si512();
++                    __m512i a13 = _mm512_setzero_si512(), a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512();
++                    __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(), a22 = _mm512_setzero_si512();
++                    __m512i a23 = _mm512_setzero_si512(), a24 = _mm512_setzero_si512(), a25 = _mm512_setzero_si512();
++                    __m512i a30 = _mm512_setzero_si512(), a31 = _mm512_setzero_si512(), a32 = _mm512_setzero_si512();
++                    __m512i a33 = _mm512_setzero_si512(), a34 = _mm512_setzero_si512(), a35 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i q0v = _mm512_loadu_si512((const void *)(q0 + k));
++                        __m512i q1v = _mm512_loadu_si512((const void *)(q1 + k));
++                        __m512i q2v = _mm512_loadu_si512((const void *)(q2 + k));
++                        __m512i q3v = _mm512_loadu_si512((const void *)(q3 + k));
++                        __m512i q4v = _mm512_loadu_si512((const void *)(q4 + k));
++                        __m512i q5v = _mm512_loadu_si512((const void *)(q5 + k));
++                        __m512i uv;
++                        uv = _mm512_load_si512((const void *)(u0 + k));
++                        a00 = _mm512_dpbusd_epi32(a00, uv, q0v); a01 = _mm512_dpbusd_epi32(a01, uv, q1v); a02 = _mm512_dpbusd_epi32(a02, uv, q2v);
++                        a03 = _mm512_dpbusd_epi32(a03, uv, q3v); a04 = _mm512_dpbusd_epi32(a04, uv, q4v); a05 = _mm512_dpbusd_epi32(a05, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u1 + k));
++                        a10 = _mm512_dpbusd_epi32(a10, uv, q0v); a11 = _mm512_dpbusd_epi32(a11, uv, q1v); a12 = _mm512_dpbusd_epi32(a12, uv, q2v);
++                        a13 = _mm512_dpbusd_epi32(a13, uv, q3v); a14 = _mm512_dpbusd_epi32(a14, uv, q4v); a15 = _mm512_dpbusd_epi32(a15, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u2 + k));
++                        a20 = _mm512_dpbusd_epi32(a20, uv, q0v); a21 = _mm512_dpbusd_epi32(a21, uv, q1v); a22 = _mm512_dpbusd_epi32(a22, uv, q2v);
++                        a23 = _mm512_dpbusd_epi32(a23, uv, q3v); a24 = _mm512_dpbusd_epi32(a24, uv, q4v); a25 = _mm512_dpbusd_epi32(a25, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u3 + k));
++                        a30 = _mm512_dpbusd_epi32(a30, uv, q0v); a31 = _mm512_dpbusd_epi32(a31, uv, q1v); a32 = _mm512_dpbusd_epi32(a32, uv, q2v);
++                        a33 = _mm512_dpbusd_epi32(a33, uv, q3v); a34 = _mm512_dpbusd_epi32(a34, uv, q4v); a35 = _mm512_dpbusd_epi32(a35, uv, q5v);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_512(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_512(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                    T256_REDUCE4_512(sc3, a03, a13, a23, a33, dx4, y3[b].d, y3[b].sum_q96);
++                    T256_REDUCE4_512(sc4, a04, a14, a24, a34, dx4, y4[b].d, y4[b].sum_q96);
++                    T256_REDUCE4_512(sc5, a05, a15, a25, a35, dx4, y5[b].d, y5[b].sum_q96);
++                }
++                float * dc0 = dst_base + (c + 0) * dst_stride_f + r; float * dc1 = dst_base + (c + 1) * dst_stride_f + r; float * dc2 = dst_base + (c + 2) * dst_stride_f + r;
++                float * dc3 = dst_base + (c + 3) * dst_stride_f + r; float * dc4 = dst_base + (c + 4) * dst_stride_f + r; float * dc5 = dst_base + (c + 5) * dst_stride_f + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++                _mm_storeu_ps(dc3, _mm_add_ps(_mm_loadu_ps(dc3), sc3));
++                _mm_storeu_ps(dc4, _mm_add_ps(_mm_loadu_ps(dc4), sc4));
++                _mm_storeu_ps(dc5, _mm_add_ps(_mm_loadu_ps(dc5), sc5));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + c * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
++                    __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i qv = _mm512_loadu_si512((const void *)(q0 + k));
++                        a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void *)(u_buf[0] + b * 256 + k)), qv);
++                        a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void *)(u_buf[1] + b * 256 + k)), qv);
++                        a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void *)(u_buf[2] + b * 256 + k)), qv);
++                        a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void *)(u_buf[3] + b * 256 + k)), qv);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_base + c * dst_stride_f + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis25_q16_h256(n, &dst_base[c * dst_stride_f + r], 0, src0_base + r * nb01, 0, src1_base + c * row_size, 0, 1);
++        }
++    }
++#elif defined(__AVX2__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(32)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(32)));
++    const __m256i ones16 = _mm256_set1_epi16(1);
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_base + c * dst_stride_f + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis25 * x0 = (const block_trellis25 *)(src0_base + (r + 0) * nb01);
++        const block_trellis25 * x1 = (const block_trellis25 *)(src0_base + (r + 1) * nb01);
++        const block_trellis25 * x2 = (const block_trellis25 *)(src0_base + (r + 2) * nb01);
++        const block_trellis25 * x3 = (const block_trellis25 *)(src0_base + (r + 3) * nb01);
++        __m256i st0a = _mm256_set1_epi16(55), st0b = _mm256_set1_epi16(55);
++        __m256i st1a = _mm256_set1_epi16(55), st1b = _mm256_set1_epi16(55);
++        __m256i st2a = _mm256_set1_epi16(55), st2b = _mm256_set1_epi16(55);
++        __m256i st3a = _mm256_set1_epi16(55), st3b = _mm256_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            t256_t25_decode_row_u8_avx2(x0 + b0, tb, &st0a, &st0b, u_buf[0], d_buf[0]);
++            t256_t25_decode_row_u8_avx2(x1 + b0, tb, &st1a, &st1b, u_buf[1], d_buf[1]);
++            t256_t25_decode_row_u8_avx2(x2 + b0, tb, &st2a, &st2b, u_buf[2], d_buf[2]);
++            t256_t25_decode_row_u8_avx2(x3 + b0, tb, &st3a, &st3b, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 3 <= ncols; c += 3) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + (c + 0) * row_size) + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)(src1_base + (c + 1) * row_size) + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)(src1_base + (c + 2) * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256, * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256, * u3 = u_buf[3] + b * 256;
++                    const int8_t  * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    __m256i a00 = _mm256_setzero_si256(), a01 = _mm256_setzero_si256(), a02 = _mm256_setzero_si256();
++                    __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256(), a12 = _mm256_setzero_si256();
++                    __m256i a20 = _mm256_setzero_si256(), a21 = _mm256_setzero_si256(), a22 = _mm256_setzero_si256();
++                    __m256i a30 = _mm256_setzero_si256(), a31 = _mm256_setzero_si256(), a32 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i uv;
++                        uv = _mm256_load_si256((const __m256i *)(u0 + k));
++                        a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u1 + k));
++                        a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u2 + k));
++                        a20 = _mm256_add_epi32(a20, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a21 = _mm256_add_epi32(a21, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a22 = _mm256_add_epi32(a22, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u3 + k));
++                        a30 = _mm256_add_epi32(a30, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a31 = _mm256_add_epi32(a31, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a32 = _mm256_add_epi32(a32, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_256(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_256(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                }
++                float * dc0 = dst_base + (c + 0) * dst_stride_f + r;
++                float * dc1 = dst_base + (c + 1) * dst_stride_f + r;
++                float * dc2 = dst_base + (c + 2) * dst_stride_f + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + c * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
++                    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i qv = _mm256_loadu_si256((const __m256i *)(q0 + k));
++                        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[0] + b * 256 + k)), qv), ones16));
++                        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[1] + b * 256 + k)), qv), ones16));
++                        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[2] + b * 256 + k)), qv), ones16));
++                        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[3] + b * 256 + k)), qv), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_base + c * dst_stride_f + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis25_q16_h256(n, &dst_base[c * dst_stride_f + r], 0, src0_base + r * nb01, 0, src1_base + c * row_size, 0, 1);
++        }
++    }
++#else
++    UNUSED(nb);
++    for (int64_t r = 0; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis25_q16_h256(n, &dst_base[c * dst_stride_f + r], 0, src0_base + r * nb01, 0, src1_base + c * row_size, 0, 1);
++        }
++    }
++#endif
++}
++
++void ggml_trellis25_sgemm_tile_ptrs(
++    int n, int64_t nrows, int64_t ncols,
++    float ** GGML_RESTRICT dst_ptrs,
++    const char * GGML_RESTRICT src0_base, size_t nb01,
++    const char ** GGML_RESTRICT src1_ptrs) {
++    assert(n % T256_QK == 0);
++    const int nb = n / T256_QK;
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(64)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(64)));
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_ptrs[c] + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis25 * x0 = (const block_trellis25 *)(src0_base + (r + 0) * nb01);
++        const block_trellis25 * x1 = (const block_trellis25 *)(src0_base + (r + 1) * nb01);
++        const block_trellis25 * x2 = (const block_trellis25 *)(src0_base + (r + 2) * nb01);
++        const block_trellis25 * x3 = (const block_trellis25 *)(src0_base + (r + 3) * nb01);
++
++        __m512i st0 = _mm512_set1_epi16(55);
++        __m512i st1 = _mm512_set1_epi16(55);
++        __m512i st2 = _mm512_set1_epi16(55);
++        __m512i st3 = _mm512_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            st0 = t256_t25_decode_row_u8_512(x0 + b0, tb, st0, u_buf[0], d_buf[0]);
++            st1 = t256_t25_decode_row_u8_512(x1 + b0, tb, st1, u_buf[1], d_buf[1]);
++            st2 = t256_t25_decode_row_u8_512(x2 + b0, tb, st2, u_buf[2], d_buf[2]);
++            st3 = t256_t25_decode_row_u8_512(x3 + b0, tb, st3, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 6 <= ncols; c += 6) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c + 0] + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)src1_ptrs[c + 1] + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)src1_ptrs[c + 2] + b0;
++                const block_q16_h256 * y3 = (const block_q16_h256 *)src1_ptrs[c + 3] + b0;
++                const block_q16_h256 * y4 = (const block_q16_h256 *)src1_ptrs[c + 4] + b0;
++                const block_q16_h256 * y5 = (const block_q16_h256 *)src1_ptrs[c + 5] + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                __m128 sc3 = _mm_setzero_ps(), sc4 = _mm_setzero_ps(), sc5 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256;
++                    const uint8_t * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256;
++                    const uint8_t * u3 = u_buf[3] + b * 256;
++                    const int8_t * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    const int8_t * q3 = y3[b].qs, * q4 = y4[b].qs, * q5 = y5[b].qs;
++                    __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512();
++                    __m512i a03 = _mm512_setzero_si512(), a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512();
++                    __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(), a12 = _mm512_setzero_si512();
++                    __m512i a13 = _mm512_setzero_si512(), a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512();
++                    __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(), a22 = _mm512_setzero_si512();
++                    __m512i a23 = _mm512_setzero_si512(), a24 = _mm512_setzero_si512(), a25 = _mm512_setzero_si512();
++                    __m512i a30 = _mm512_setzero_si512(), a31 = _mm512_setzero_si512(), a32 = _mm512_setzero_si512();
++                    __m512i a33 = _mm512_setzero_si512(), a34 = _mm512_setzero_si512(), a35 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i q0v = _mm512_loadu_si512((const void *)(q0 + k));
++                        __m512i q1v = _mm512_loadu_si512((const void *)(q1 + k));
++                        __m512i q2v = _mm512_loadu_si512((const void *)(q2 + k));
++                        __m512i q3v = _mm512_loadu_si512((const void *)(q3 + k));
++                        __m512i q4v = _mm512_loadu_si512((const void *)(q4 + k));
++                        __m512i q5v = _mm512_loadu_si512((const void *)(q5 + k));
++                        __m512i uv;
++                        uv = _mm512_load_si512((const void *)(u0 + k));
++                        a00 = _mm512_dpbusd_epi32(a00, uv, q0v); a01 = _mm512_dpbusd_epi32(a01, uv, q1v); a02 = _mm512_dpbusd_epi32(a02, uv, q2v);
++                        a03 = _mm512_dpbusd_epi32(a03, uv, q3v); a04 = _mm512_dpbusd_epi32(a04, uv, q4v); a05 = _mm512_dpbusd_epi32(a05, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u1 + k));
++                        a10 = _mm512_dpbusd_epi32(a10, uv, q0v); a11 = _mm512_dpbusd_epi32(a11, uv, q1v); a12 = _mm512_dpbusd_epi32(a12, uv, q2v);
++                        a13 = _mm512_dpbusd_epi32(a13, uv, q3v); a14 = _mm512_dpbusd_epi32(a14, uv, q4v); a15 = _mm512_dpbusd_epi32(a15, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u2 + k));
++                        a20 = _mm512_dpbusd_epi32(a20, uv, q0v); a21 = _mm512_dpbusd_epi32(a21, uv, q1v); a22 = _mm512_dpbusd_epi32(a22, uv, q2v);
++                        a23 = _mm512_dpbusd_epi32(a23, uv, q3v); a24 = _mm512_dpbusd_epi32(a24, uv, q4v); a25 = _mm512_dpbusd_epi32(a25, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u3 + k));
++                        a30 = _mm512_dpbusd_epi32(a30, uv, q0v); a31 = _mm512_dpbusd_epi32(a31, uv, q1v); a32 = _mm512_dpbusd_epi32(a32, uv, q2v);
++                        a33 = _mm512_dpbusd_epi32(a33, uv, q3v); a34 = _mm512_dpbusd_epi32(a34, uv, q4v); a35 = _mm512_dpbusd_epi32(a35, uv, q5v);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_512(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_512(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                    T256_REDUCE4_512(sc3, a03, a13, a23, a33, dx4, y3[b].d, y3[b].sum_q96);
++                    T256_REDUCE4_512(sc4, a04, a14, a24, a34, dx4, y4[b].d, y4[b].sum_q96);
++                    T256_REDUCE4_512(sc5, a05, a15, a25, a35, dx4, y5[b].d, y5[b].sum_q96);
++                }
++                float * dc0 = dst_ptrs[c + 0] + r; float * dc1 = dst_ptrs[c + 1] + r; float * dc2 = dst_ptrs[c + 2] + r;
++                float * dc3 = dst_ptrs[c + 3] + r; float * dc4 = dst_ptrs[c + 4] + r; float * dc5 = dst_ptrs[c + 5] + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++                _mm_storeu_ps(dc3, _mm_add_ps(_mm_loadu_ps(dc3), sc3));
++                _mm_storeu_ps(dc4, _mm_add_ps(_mm_loadu_ps(dc4), sc4));
++                _mm_storeu_ps(dc5, _mm_add_ps(_mm_loadu_ps(dc5), sc5));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c] + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
++                    __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i qv = _mm512_loadu_si512((const void *)(q0 + k));
++                        a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void *)(u_buf[0] + b * 256 + k)), qv);
++                        a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void *)(u_buf[1] + b * 256 + k)), qv);
++                        a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void *)(u_buf[2] + b * 256 + k)), qv);
++                        a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void *)(u_buf[3] + b * 256 + k)), qv);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_ptrs[c] + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis25_q16_h256(n, dst_ptrs[c] + r, 0, src0_base + r * nb01, 0, src1_ptrs[c], 0, 1);
++        }
++    }
++#elif defined(__AVX2__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(32)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(32)));
++    const __m256i ones16 = _mm256_set1_epi16(1);
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_ptrs[c] + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis25 * x0 = (const block_trellis25 *)(src0_base + (r + 0) * nb01);
++        const block_trellis25 * x1 = (const block_trellis25 *)(src0_base + (r + 1) * nb01);
++        const block_trellis25 * x2 = (const block_trellis25 *)(src0_base + (r + 2) * nb01);
++        const block_trellis25 * x3 = (const block_trellis25 *)(src0_base + (r + 3) * nb01);
++        __m256i st0a = _mm256_set1_epi16(55), st0b = _mm256_set1_epi16(55);
++        __m256i st1a = _mm256_set1_epi16(55), st1b = _mm256_set1_epi16(55);
++        __m256i st2a = _mm256_set1_epi16(55), st2b = _mm256_set1_epi16(55);
++        __m256i st3a = _mm256_set1_epi16(55), st3b = _mm256_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            t256_t25_decode_row_u8_avx2(x0 + b0, tb, &st0a, &st0b, u_buf[0], d_buf[0]);
++            t256_t25_decode_row_u8_avx2(x1 + b0, tb, &st1a, &st1b, u_buf[1], d_buf[1]);
++            t256_t25_decode_row_u8_avx2(x2 + b0, tb, &st2a, &st2b, u_buf[2], d_buf[2]);
++            t256_t25_decode_row_u8_avx2(x3 + b0, tb, &st3a, &st3b, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 3 <= ncols; c += 3) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c + 0] + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)src1_ptrs[c + 1] + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)src1_ptrs[c + 2] + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256, * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256, * u3 = u_buf[3] + b * 256;
++                    const int8_t  * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    __m256i a00 = _mm256_setzero_si256(), a01 = _mm256_setzero_si256(), a02 = _mm256_setzero_si256();
++                    __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256(), a12 = _mm256_setzero_si256();
++                    __m256i a20 = _mm256_setzero_si256(), a21 = _mm256_setzero_si256(), a22 = _mm256_setzero_si256();
++                    __m256i a30 = _mm256_setzero_si256(), a31 = _mm256_setzero_si256(), a32 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i uv;
++                        uv = _mm256_load_si256((const __m256i *)(u0 + k));
++                        a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u1 + k));
++                        a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u2 + k));
++                        a20 = _mm256_add_epi32(a20, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a21 = _mm256_add_epi32(a21, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a22 = _mm256_add_epi32(a22, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u3 + k));
++                        a30 = _mm256_add_epi32(a30, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a31 = _mm256_add_epi32(a31, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a32 = _mm256_add_epi32(a32, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_256(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_256(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                }
++                float * dc0 = dst_ptrs[c + 0] + r;
++                float * dc1 = dst_ptrs[c + 1] + r;
++                float * dc2 = dst_ptrs[c + 2] + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c] + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
++                    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i qv = _mm256_loadu_si256((const __m256i *)(q0 + k));
++                        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[0] + b * 256 + k)), qv), ones16));
++                        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[1] + b * 256 + k)), qv), ones16));
++                        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[2] + b * 256 + k)), qv), ones16));
++                        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[3] + b * 256 + k)), qv), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_ptrs[c] + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis25_q16_h256(n, dst_ptrs[c] + r, 0, src0_base + r * nb01, 0, src1_ptrs[c], 0, 1);
++        }
++    }
++#else
++    UNUSED(nb);
++    for (int64_t r = 0; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis25_q16_h256(n, dst_ptrs[c] + r, 0, src0_base + r * nb01, 0, src1_ptrs[c], 0, 1);
++        }
++    }
++#endif
++}
++
++// ============================================================================
++// TRELLIS35-256 L1-tiled int8 SGEMM
++// ============================================================================
++void ggml_trellis35_256_sgemm_tile(
++    int n, int64_t nrows, int64_t ncols,
++    float * GGML_RESTRICT dst_base, int64_t dst_stride_f,
++    const char * GGML_RESTRICT src0_base, size_t nb01,
++    const char * GGML_RESTRICT src1_base, size_t row_size) {
++    assert(n % T256_QK == 0);
++    const int nb = n / T256_QK;
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(64)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(64)));
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_base + c * dst_stride_f + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis35_256 * x0 = (const block_trellis35_256 *)(src0_base + (r + 0) * nb01);
++        const block_trellis35_256 * x1 = (const block_trellis35_256 *)(src0_base + (r + 1) * nb01);
++        const block_trellis35_256 * x2 = (const block_trellis35_256 *)(src0_base + (r + 2) * nb01);
++        const block_trellis35_256 * x3 = (const block_trellis35_256 *)(src0_base + (r + 3) * nb01);
++
++        __m512i st0 = _mm512_set1_epi16(55);
++        __m512i st1 = _mm512_set1_epi16(55);
++        __m512i st2 = _mm512_set1_epi16(55);
++        __m512i st3 = _mm512_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            st0 = t256_t35_256_decode_row_u8_512(x0 + b0, tb, st0, u_buf[0], d_buf[0]);
++            st1 = t256_t35_256_decode_row_u8_512(x1 + b0, tb, st1, u_buf[1], d_buf[1]);
++            st2 = t256_t35_256_decode_row_u8_512(x2 + b0, tb, st2, u_buf[2], d_buf[2]);
++            st3 = t256_t35_256_decode_row_u8_512(x3 + b0, tb, st3, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 6 <= ncols; c += 6) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + (c + 0) * row_size) + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)(src1_base + (c + 1) * row_size) + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)(src1_base + (c + 2) * row_size) + b0;
++                const block_q16_h256 * y3 = (const block_q16_h256 *)(src1_base + (c + 3) * row_size) + b0;
++                const block_q16_h256 * y4 = (const block_q16_h256 *)(src1_base + (c + 4) * row_size) + b0;
++                const block_q16_h256 * y5 = (const block_q16_h256 *)(src1_base + (c + 5) * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                __m128 sc3 = _mm_setzero_ps(), sc4 = _mm_setzero_ps(), sc5 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256;
++                    const uint8_t * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256;
++                    const uint8_t * u3 = u_buf[3] + b * 256;
++                    const int8_t * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    const int8_t * q3 = y3[b].qs, * q4 = y4[b].qs, * q5 = y5[b].qs;
++                    __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512();
++                    __m512i a03 = _mm512_setzero_si512(), a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512();
++                    __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(), a12 = _mm512_setzero_si512();
++                    __m512i a13 = _mm512_setzero_si512(), a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512();
++                    __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(), a22 = _mm512_setzero_si512();
++                    __m512i a23 = _mm512_setzero_si512(), a24 = _mm512_setzero_si512(), a25 = _mm512_setzero_si512();
++                    __m512i a30 = _mm512_setzero_si512(), a31 = _mm512_setzero_si512(), a32 = _mm512_setzero_si512();
++                    __m512i a33 = _mm512_setzero_si512(), a34 = _mm512_setzero_si512(), a35 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i q0v = _mm512_loadu_si512((const void *)(q0 + k));
++                        __m512i q1v = _mm512_loadu_si512((const void *)(q1 + k));
++                        __m512i q2v = _mm512_loadu_si512((const void *)(q2 + k));
++                        __m512i q3v = _mm512_loadu_si512((const void *)(q3 + k));
++                        __m512i q4v = _mm512_loadu_si512((const void *)(q4 + k));
++                        __m512i q5v = _mm512_loadu_si512((const void *)(q5 + k));
++                        __m512i uv;
++                        uv = _mm512_load_si512((const void *)(u0 + k));
++                        a00 = _mm512_dpbusd_epi32(a00, uv, q0v); a01 = _mm512_dpbusd_epi32(a01, uv, q1v); a02 = _mm512_dpbusd_epi32(a02, uv, q2v);
++                        a03 = _mm512_dpbusd_epi32(a03, uv, q3v); a04 = _mm512_dpbusd_epi32(a04, uv, q4v); a05 = _mm512_dpbusd_epi32(a05, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u1 + k));
++                        a10 = _mm512_dpbusd_epi32(a10, uv, q0v); a11 = _mm512_dpbusd_epi32(a11, uv, q1v); a12 = _mm512_dpbusd_epi32(a12, uv, q2v);
++                        a13 = _mm512_dpbusd_epi32(a13, uv, q3v); a14 = _mm512_dpbusd_epi32(a14, uv, q4v); a15 = _mm512_dpbusd_epi32(a15, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u2 + k));
++                        a20 = _mm512_dpbusd_epi32(a20, uv, q0v); a21 = _mm512_dpbusd_epi32(a21, uv, q1v); a22 = _mm512_dpbusd_epi32(a22, uv, q2v);
++                        a23 = _mm512_dpbusd_epi32(a23, uv, q3v); a24 = _mm512_dpbusd_epi32(a24, uv, q4v); a25 = _mm512_dpbusd_epi32(a25, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u3 + k));
++                        a30 = _mm512_dpbusd_epi32(a30, uv, q0v); a31 = _mm512_dpbusd_epi32(a31, uv, q1v); a32 = _mm512_dpbusd_epi32(a32, uv, q2v);
++                        a33 = _mm512_dpbusd_epi32(a33, uv, q3v); a34 = _mm512_dpbusd_epi32(a34, uv, q4v); a35 = _mm512_dpbusd_epi32(a35, uv, q5v);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_512(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_512(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                    T256_REDUCE4_512(sc3, a03, a13, a23, a33, dx4, y3[b].d, y3[b].sum_q96);
++                    T256_REDUCE4_512(sc4, a04, a14, a24, a34, dx4, y4[b].d, y4[b].sum_q96);
++                    T256_REDUCE4_512(sc5, a05, a15, a25, a35, dx4, y5[b].d, y5[b].sum_q96);
++                }
++                float * dc0 = dst_base + (c + 0) * dst_stride_f + r; float * dc1 = dst_base + (c + 1) * dst_stride_f + r; float * dc2 = dst_base + (c + 2) * dst_stride_f + r;
++                float * dc3 = dst_base + (c + 3) * dst_stride_f + r; float * dc4 = dst_base + (c + 4) * dst_stride_f + r; float * dc5 = dst_base + (c + 5) * dst_stride_f + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++                _mm_storeu_ps(dc3, _mm_add_ps(_mm_loadu_ps(dc3), sc3));
++                _mm_storeu_ps(dc4, _mm_add_ps(_mm_loadu_ps(dc4), sc4));
++                _mm_storeu_ps(dc5, _mm_add_ps(_mm_loadu_ps(dc5), sc5));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + c * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
++                    __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i qv = _mm512_loadu_si512((const void *)(q0 + k));
++                        a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void *)(u_buf[0] + b * 256 + k)), qv);
++                        a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void *)(u_buf[1] + b * 256 + k)), qv);
++                        a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void *)(u_buf[2] + b * 256 + k)), qv);
++                        a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void *)(u_buf[3] + b * 256 + k)), qv);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_base + c * dst_stride_f + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis35_256_q16_h256(n, &dst_base[c * dst_stride_f + r], 0, src0_base + r * nb01, 0, src1_base + c * row_size, 0, 1);
++        }
++    }
++#elif defined(__AVX2__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(32)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(32)));
++    const __m256i ones16 = _mm256_set1_epi16(1);
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_base + c * dst_stride_f + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis35_256 * x0 = (const block_trellis35_256 *)(src0_base + (r + 0) * nb01);
++        const block_trellis35_256 * x1 = (const block_trellis35_256 *)(src0_base + (r + 1) * nb01);
++        const block_trellis35_256 * x2 = (const block_trellis35_256 *)(src0_base + (r + 2) * nb01);
++        const block_trellis35_256 * x3 = (const block_trellis35_256 *)(src0_base + (r + 3) * nb01);
++        __m256i st0a = _mm256_set1_epi16(55), st0b = _mm256_set1_epi16(55);
++        __m256i st1a = _mm256_set1_epi16(55), st1b = _mm256_set1_epi16(55);
++        __m256i st2a = _mm256_set1_epi16(55), st2b = _mm256_set1_epi16(55);
++        __m256i st3a = _mm256_set1_epi16(55), st3b = _mm256_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            t256_t35_256_decode_row_u8_avx2(x0 + b0, tb, &st0a, &st0b, u_buf[0], d_buf[0]);
++            t256_t35_256_decode_row_u8_avx2(x1 + b0, tb, &st1a, &st1b, u_buf[1], d_buf[1]);
++            t256_t35_256_decode_row_u8_avx2(x2 + b0, tb, &st2a, &st2b, u_buf[2], d_buf[2]);
++            t256_t35_256_decode_row_u8_avx2(x3 + b0, tb, &st3a, &st3b, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 3 <= ncols; c += 3) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + (c + 0) * row_size) + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)(src1_base + (c + 1) * row_size) + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)(src1_base + (c + 2) * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256, * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256, * u3 = u_buf[3] + b * 256;
++                    const int8_t  * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    __m256i a00 = _mm256_setzero_si256(), a01 = _mm256_setzero_si256(), a02 = _mm256_setzero_si256();
++                    __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256(), a12 = _mm256_setzero_si256();
++                    __m256i a20 = _mm256_setzero_si256(), a21 = _mm256_setzero_si256(), a22 = _mm256_setzero_si256();
++                    __m256i a30 = _mm256_setzero_si256(), a31 = _mm256_setzero_si256(), a32 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i uv;
++                        uv = _mm256_load_si256((const __m256i *)(u0 + k));
++                        a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u1 + k));
++                        a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u2 + k));
++                        a20 = _mm256_add_epi32(a20, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a21 = _mm256_add_epi32(a21, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a22 = _mm256_add_epi32(a22, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u3 + k));
++                        a30 = _mm256_add_epi32(a30, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a31 = _mm256_add_epi32(a31, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a32 = _mm256_add_epi32(a32, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_256(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_256(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                }
++                float * dc0 = dst_base + (c + 0) * dst_stride_f + r;
++                float * dc1 = dst_base + (c + 1) * dst_stride_f + r;
++                float * dc2 = dst_base + (c + 2) * dst_stride_f + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)(src1_base + c * row_size) + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
++                    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i qv = _mm256_loadu_si256((const __m256i *)(q0 + k));
++                        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[0] + b * 256 + k)), qv), ones16));
++                        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[1] + b * 256 + k)), qv), ones16));
++                        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[2] + b * 256 + k)), qv), ones16));
++                        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[3] + b * 256 + k)), qv), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_base + c * dst_stride_f + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis35_256_q16_h256(n, &dst_base[c * dst_stride_f + r], 0, src0_base + r * nb01, 0, src1_base + c * row_size, 0, 1);
++        }
++    }
++#else
++    UNUSED(nb);
++    for (int64_t r = 0; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis35_256_q16_h256(n, &dst_base[c * dst_stride_f + r], 0, src0_base + r * nb01, 0, src1_base + c * row_size, 0, 1);
++        }
++    }
++#endif
++}
++
++void ggml_trellis35_256_sgemm_tile_ptrs(
++    int n, int64_t nrows, int64_t ncols,
++    float ** GGML_RESTRICT dst_ptrs,
++    const char * GGML_RESTRICT src0_base, size_t nb01,
++    const char ** GGML_RESTRICT src1_ptrs) {
++    assert(n % T256_QK == 0);
++    const int nb = n / T256_QK;
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(64)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(64)));
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_ptrs[c] + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis35_256 * x0 = (const block_trellis35_256 *)(src0_base + (r + 0) * nb01);
++        const block_trellis35_256 * x1 = (const block_trellis35_256 *)(src0_base + (r + 1) * nb01);
++        const block_trellis35_256 * x2 = (const block_trellis35_256 *)(src0_base + (r + 2) * nb01);
++        const block_trellis35_256 * x3 = (const block_trellis35_256 *)(src0_base + (r + 3) * nb01);
++
++        __m512i st0 = _mm512_set1_epi16(55);
++        __m512i st1 = _mm512_set1_epi16(55);
++        __m512i st2 = _mm512_set1_epi16(55);
++        __m512i st3 = _mm512_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            st0 = t256_t35_256_decode_row_u8_512(x0 + b0, tb, st0, u_buf[0], d_buf[0]);
++            st1 = t256_t35_256_decode_row_u8_512(x1 + b0, tb, st1, u_buf[1], d_buf[1]);
++            st2 = t256_t35_256_decode_row_u8_512(x2 + b0, tb, st2, u_buf[2], d_buf[2]);
++            st3 = t256_t35_256_decode_row_u8_512(x3 + b0, tb, st3, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 6 <= ncols; c += 6) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c + 0] + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)src1_ptrs[c + 1] + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)src1_ptrs[c + 2] + b0;
++                const block_q16_h256 * y3 = (const block_q16_h256 *)src1_ptrs[c + 3] + b0;
++                const block_q16_h256 * y4 = (const block_q16_h256 *)src1_ptrs[c + 4] + b0;
++                const block_q16_h256 * y5 = (const block_q16_h256 *)src1_ptrs[c + 5] + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                __m128 sc3 = _mm_setzero_ps(), sc4 = _mm_setzero_ps(), sc5 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256;
++                    const uint8_t * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256;
++                    const uint8_t * u3 = u_buf[3] + b * 256;
++                    const int8_t * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    const int8_t * q3 = y3[b].qs, * q4 = y4[b].qs, * q5 = y5[b].qs;
++                    __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512();
++                    __m512i a03 = _mm512_setzero_si512(), a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512();
++                    __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(), a12 = _mm512_setzero_si512();
++                    __m512i a13 = _mm512_setzero_si512(), a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512();
++                    __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(), a22 = _mm512_setzero_si512();
++                    __m512i a23 = _mm512_setzero_si512(), a24 = _mm512_setzero_si512(), a25 = _mm512_setzero_si512();
++                    __m512i a30 = _mm512_setzero_si512(), a31 = _mm512_setzero_si512(), a32 = _mm512_setzero_si512();
++                    __m512i a33 = _mm512_setzero_si512(), a34 = _mm512_setzero_si512(), a35 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i q0v = _mm512_loadu_si512((const void *)(q0 + k));
++                        __m512i q1v = _mm512_loadu_si512((const void *)(q1 + k));
++                        __m512i q2v = _mm512_loadu_si512((const void *)(q2 + k));
++                        __m512i q3v = _mm512_loadu_si512((const void *)(q3 + k));
++                        __m512i q4v = _mm512_loadu_si512((const void *)(q4 + k));
++                        __m512i q5v = _mm512_loadu_si512((const void *)(q5 + k));
++                        __m512i uv;
++                        uv = _mm512_load_si512((const void *)(u0 + k));
++                        a00 = _mm512_dpbusd_epi32(a00, uv, q0v); a01 = _mm512_dpbusd_epi32(a01, uv, q1v); a02 = _mm512_dpbusd_epi32(a02, uv, q2v);
++                        a03 = _mm512_dpbusd_epi32(a03, uv, q3v); a04 = _mm512_dpbusd_epi32(a04, uv, q4v); a05 = _mm512_dpbusd_epi32(a05, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u1 + k));
++                        a10 = _mm512_dpbusd_epi32(a10, uv, q0v); a11 = _mm512_dpbusd_epi32(a11, uv, q1v); a12 = _mm512_dpbusd_epi32(a12, uv, q2v);
++                        a13 = _mm512_dpbusd_epi32(a13, uv, q3v); a14 = _mm512_dpbusd_epi32(a14, uv, q4v); a15 = _mm512_dpbusd_epi32(a15, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u2 + k));
++                        a20 = _mm512_dpbusd_epi32(a20, uv, q0v); a21 = _mm512_dpbusd_epi32(a21, uv, q1v); a22 = _mm512_dpbusd_epi32(a22, uv, q2v);
++                        a23 = _mm512_dpbusd_epi32(a23, uv, q3v); a24 = _mm512_dpbusd_epi32(a24, uv, q4v); a25 = _mm512_dpbusd_epi32(a25, uv, q5v);
++                        uv = _mm512_load_si512((const void *)(u3 + k));
++                        a30 = _mm512_dpbusd_epi32(a30, uv, q0v); a31 = _mm512_dpbusd_epi32(a31, uv, q1v); a32 = _mm512_dpbusd_epi32(a32, uv, q2v);
++                        a33 = _mm512_dpbusd_epi32(a33, uv, q3v); a34 = _mm512_dpbusd_epi32(a34, uv, q4v); a35 = _mm512_dpbusd_epi32(a35, uv, q5v);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_512(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_512(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                    T256_REDUCE4_512(sc3, a03, a13, a23, a33, dx4, y3[b].d, y3[b].sum_q96);
++                    T256_REDUCE4_512(sc4, a04, a14, a24, a34, dx4, y4[b].d, y4[b].sum_q96);
++                    T256_REDUCE4_512(sc5, a05, a15, a25, a35, dx4, y5[b].d, y5[b].sum_q96);
++                }
++                float * dc0 = dst_ptrs[c + 0] + r; float * dc1 = dst_ptrs[c + 1] + r; float * dc2 = dst_ptrs[c + 2] + r;
++                float * dc3 = dst_ptrs[c + 3] + r; float * dc4 = dst_ptrs[c + 4] + r; float * dc5 = dst_ptrs[c + 5] + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++                _mm_storeu_ps(dc3, _mm_add_ps(_mm_loadu_ps(dc3), sc3));
++                _mm_storeu_ps(dc4, _mm_add_ps(_mm_loadu_ps(dc4), sc4));
++                _mm_storeu_ps(dc5, _mm_add_ps(_mm_loadu_ps(dc5), sc5));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c] + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
++                    __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
++                    for (int k = 0; k < 256; k += 64) {
++                        __m512i qv = _mm512_loadu_si512((const void *)(q0 + k));
++                        a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void *)(u_buf[0] + b * 256 + k)), qv);
++                        a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void *)(u_buf[1] + b * 256 + k)), qv);
++                        a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void *)(u_buf[2] + b * 256 + k)), qv);
++                        a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void *)(u_buf[3] + b * 256 + k)), qv);
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_512(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_ptrs[c] + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis35_256_q16_h256(n, dst_ptrs[c] + r, 0, src0_base + r * nb01, 0, src1_ptrs[c], 0, 1);
++        }
++    }
++#elif defined(__AVX2__)
++    enum { K_TILE_BLKS = 8 };
++    uint8_t u_buf[4][K_TILE_BLKS * 256] __attribute__((aligned(32)));
++    float   d_buf[4][K_TILE_BLKS]       __attribute__((aligned(32)));
++    const __m256i ones16 = _mm256_set1_epi16(1);
++
++    int64_t r = 0;
++    for (; r + 4 <= nrows; r += 4) {
++        for (int64_t c = 0; c < ncols; c++) {
++            float * dc = dst_ptrs[c] + r;
++            dc[0] = 0.0f; dc[1] = 0.0f; dc[2] = 0.0f; dc[3] = 0.0f;
++        }
++        const block_trellis35_256 * x0 = (const block_trellis35_256 *)(src0_base + (r + 0) * nb01);
++        const block_trellis35_256 * x1 = (const block_trellis35_256 *)(src0_base + (r + 1) * nb01);
++        const block_trellis35_256 * x2 = (const block_trellis35_256 *)(src0_base + (r + 2) * nb01);
++        const block_trellis35_256 * x3 = (const block_trellis35_256 *)(src0_base + (r + 3) * nb01);
++        __m256i st0a = _mm256_set1_epi16(55), st0b = _mm256_set1_epi16(55);
++        __m256i st1a = _mm256_set1_epi16(55), st1b = _mm256_set1_epi16(55);
++        __m256i st2a = _mm256_set1_epi16(55), st2b = _mm256_set1_epi16(55);
++        __m256i st3a = _mm256_set1_epi16(55), st3b = _mm256_set1_epi16(55);
++
++        for (int b0 = 0; b0 < nb; b0 += K_TILE_BLKS) {
++            const int tb = (nb - b0) < K_TILE_BLKS ? (nb - b0) : K_TILE_BLKS;
++            t256_t35_256_decode_row_u8_avx2(x0 + b0, tb, &st0a, &st0b, u_buf[0], d_buf[0]);
++            t256_t35_256_decode_row_u8_avx2(x1 + b0, tb, &st1a, &st1b, u_buf[1], d_buf[1]);
++            t256_t35_256_decode_row_u8_avx2(x2 + b0, tb, &st2a, &st2b, u_buf[2], d_buf[2]);
++            t256_t35_256_decode_row_u8_avx2(x3 + b0, tb, &st3a, &st3b, u_buf[3], d_buf[3]);
++
++            int64_t c = 0;
++            for (; c + 3 <= ncols; c += 3) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c + 0] + b0;
++                const block_q16_h256 * y1 = (const block_q16_h256 *)src1_ptrs[c + 1] + b0;
++                const block_q16_h256 * y2 = (const block_q16_h256 *)src1_ptrs[c + 2] + b0;
++                __m128 sc0 = _mm_setzero_ps(), sc1 = _mm_setzero_ps(), sc2 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const uint8_t * u0 = u_buf[0] + b * 256, * u1 = u_buf[1] + b * 256;
++                    const uint8_t * u2 = u_buf[2] + b * 256, * u3 = u_buf[3] + b * 256;
++                    const int8_t  * q0 = y0[b].qs, * q1 = y1[b].qs, * q2 = y2[b].qs;
++                    __m256i a00 = _mm256_setzero_si256(), a01 = _mm256_setzero_si256(), a02 = _mm256_setzero_si256();
++                    __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256(), a12 = _mm256_setzero_si256();
++                    __m256i a20 = _mm256_setzero_si256(), a21 = _mm256_setzero_si256(), a22 = _mm256_setzero_si256();
++                    __m256i a30 = _mm256_setzero_si256(), a31 = _mm256_setzero_si256(), a32 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i uv;
++                        uv = _mm256_load_si256((const __m256i *)(u0 + k));
++                        a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u1 + k));
++                        a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u2 + k));
++                        a20 = _mm256_add_epi32(a20, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a21 = _mm256_add_epi32(a21, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a22 = _mm256_add_epi32(a22, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                        uv = _mm256_load_si256((const __m256i *)(u3 + k));
++                        a30 = _mm256_add_epi32(a30, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q0 + k))), ones16));
++                        a31 = _mm256_add_epi32(a31, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q1 + k))), ones16));
++                        a32 = _mm256_add_epi32(a32, _mm256_madd_epi16(_mm256_maddubs_epi16(uv, _mm256_loadu_si256((const __m256i *)(q2 + k))), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a00, a10, a20, a30, dx4, y0[b].d, y0[b].sum_q96);
++                    T256_REDUCE4_256(sc1, a01, a11, a21, a31, dx4, y1[b].d, y1[b].sum_q96);
++                    T256_REDUCE4_256(sc2, a02, a12, a22, a32, dx4, y2[b].d, y2[b].sum_q96);
++                }
++                float * dc0 = dst_ptrs[c + 0] + r;
++                float * dc1 = dst_ptrs[c + 1] + r;
++                float * dc2 = dst_ptrs[c + 2] + r;
++                _mm_storeu_ps(dc0, _mm_add_ps(_mm_loadu_ps(dc0), sc0));
++                _mm_storeu_ps(dc1, _mm_add_ps(_mm_loadu_ps(dc1), sc1));
++                _mm_storeu_ps(dc2, _mm_add_ps(_mm_loadu_ps(dc2), sc2));
++            }
++            for (; c < ncols; c++) {
++                const block_q16_h256 * y0 = (const block_q16_h256 *)src1_ptrs[c] + b0;
++                __m128 sc0 = _mm_setzero_ps();
++                for (int b = 0; b < tb; b++) {
++                    const int8_t * q0 = y0[b].qs;
++                    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
++                    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
++                    for (int k = 0; k < 256; k += 32) {
++                        __m256i qv = _mm256_loadu_si256((const __m256i *)(q0 + k));
++                        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[0] + b * 256 + k)), qv), ones16));
++                        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[1] + b * 256 + k)), qv), ones16));
++                        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[2] + b * 256 + k)), qv), ones16));
++                        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(u_buf[3] + b * 256 + k)), qv), ones16));
++                    }
++                    const __m128 dx4 = _mm_setr_ps(d_buf[0][b], d_buf[1][b], d_buf[2][b], d_buf[3][b]);
++                    T256_REDUCE4_256(sc0, a0, a1, a2, a3, dx4, y0[b].d, y0[b].sum_q96);
++                }
++                float * dc = dst_ptrs[c] + r;
++                _mm_storeu_ps(dc, _mm_add_ps(_mm_loadu_ps(dc), sc0));
++            }
++        }
++    }
++    for (; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis35_256_q16_h256(n, dst_ptrs[c] + r, 0, src0_base + r * nb01, 0, src1_ptrs[c], 0, 1);
++        }
++    }
++#else
++    UNUSED(nb);
++    for (int64_t r = 0; r < nrows; r++) {
++        for (int64_t c = 0; c < ncols; c++) {
++            ggml_vec_dot_trellis35_256_q16_h256(n, dst_ptrs[c] + r, 0, src0_base + r * nb01, 0, src1_ptrs[c], 0, 1);
++        }
++    }
++#endif
++}
++
++#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
++#undef T256_REDUCE4_512
++#endif
++#if defined(__AVX2__)
++#undef T256_REDUCE4_256
++#endif
+\ No newline at end of file
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index c2826fc..a02ba79 100644
+index c2826fc..3ce8ba5 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -305,6 +305,30 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+@@ -305,6 +305,48 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
          .vec_dot_type             = GGML_TYPE_F32,
          .nrows                    = 1,
      },
@@ -1908,10 +3647,28 @@ index c2826fc..a02ba79 100644
 +        .vec_dot_type             = GGML_TYPE_Q16_H128,
 +        .nrows                    = 1,
 +    },
++    [GGML_TYPE_Q16_H256] = {
++        .from_float               = quantize_row_q16_h256,
++        .vec_dot                  = NULL,
++        .vec_dot_type             = GGML_TYPE_Q16_H256,
++        .nrows                    = 1,
++    },
++    [GGML_TYPE_TRELLIS25] = {
++        .from_float               = NULL,
++        .vec_dot                  = ggml_vec_dot_trellis25_q16_h256,
++        .vec_dot_type             = GGML_TYPE_Q16_H256,
++        .nrows                    = 1,
++    },
++    [GGML_TYPE_TRELLIS35_256] = {
++        .from_float               = NULL,
++        .vec_dot                  = ggml_vec_dot_trellis35_256_q16_h256,
++        .vec_dot_type             = GGML_TYPE_Q16_H256,
++        .nrows                    = 1,
++    },
      [GGML_TYPE_Q2_K] = {
          .from_float               = quantize_row_q2_K,
          .vec_dot                  = ggml_vec_dot_q2_K_q8_K,
-@@ -1218,6 +1242,37 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1218,6 +1260,41 @@ static void ggml_compute_forward_mul_mat_one_chunk(
      // 16 * 2, accounting for mmla kernels
      float tmp[32];
  
@@ -1931,7 +3688,7 @@ index c2826fc..a02ba79 100644
 +    }
 +#endif
 +    // TRELLIS3/TRELLIS2/TRELLIS35 fast path: L1-tiled 4-Row x 3-Col AVX2 int8 SGEMM for pp!
-+    if ((type == GGML_TYPE_TRELLIS3 || type == GGML_TYPE_TRELLIS2 || type == GGML_TYPE_TRELLIS35) && (ir1_end - ir1_start) >= 2 && ne12 == 1 && ne13 == 1 && (src1_cont || src1->type != vec_dot_type)) {
++    if ((type == GGML_TYPE_TRELLIS3 || type == GGML_TYPE_TRELLIS2 || type == GGML_TYPE_TRELLIS35 || type == GGML_TYPE_TRELLIS25 || type == GGML_TYPE_TRELLIS35_256) && (ir1_end - ir1_start) >= 2 && ne12 == 1 && ne13 == 1 && (src1_cont || src1->type != vec_dot_type)) {
 +        const char * src0_base = (const char *)src0->data + ir0_start * nb01;
 +        const char * src1_base = (const char *)wdata + ir1_start * row_size;
 +        const int64_t dst_stride_f = (int64_t)(nb1 / sizeof(float));
@@ -1940,8 +3697,12 @@ index c2826fc..a02ba79 100644
 +            ggml_trellis3_sgemm_tile(ne00, ir0_end - ir0_start, ir1_end - ir1_start, dst_base, dst_stride_f, src0_base, nb01, src1_base, row_size);
 +        } else if (type == GGML_TYPE_TRELLIS2) {
 +            ggml_trellis2_sgemm_tile(ne00, ir0_end - ir0_start, ir1_end - ir1_start, dst_base, dst_stride_f, src0_base, nb01, src1_base, row_size);
-+        } else {
++        } else if (type == GGML_TYPE_TRELLIS35) {
 +            ggml_trellis35_sgemm_tile(ne00, ir0_end - ir0_start, ir1_end - ir1_start, dst_base, dst_stride_f, src0_base, nb01, src1_base, row_size);
++        } else if (type == GGML_TYPE_TRELLIS25) {
++            ggml_trellis25_sgemm_tile(ne00, ir0_end - ir0_start, ir1_end - ir1_start, dst_base, dst_stride_f, src0_base, nb01, src1_base, row_size);
++        } else {
++            ggml_trellis35_256_sgemm_tile(ne00, ir0_end - ir0_start, ir1_end - ir1_start, dst_base, dst_stride_f, src0_base, nb01, src1_base, row_size);
 +        }
 +        return;
 +    }
@@ -1949,12 +3710,12 @@ index c2826fc..a02ba79 100644
      for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
          for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
              for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
-@@ -1517,6 +1572,36 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -1517,6 +1594,44 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
  
      float tmp[16];
  
 +    // TRELLIS3/TRELLIS35 MoE batched SGEMM path: decodes expert weights ONCE for all tokens routed to cur_a!
-+    if ((type == GGML_TYPE_TRELLIS3 || type == GGML_TYPE_TRELLIS35) && (ir1_end - ir1_start) >= 2) {
++    if ((type == GGML_TYPE_TRELLIS3 || type == GGML_TYPE_TRELLIS35 || type == GGML_TYPE_TRELLIS25 || type == GGML_TYPE_TRELLIS35_256) && (ir1_end - ir1_start) >= 2) {
 +        const char * s1p[64];
 +        float * dp[64];
 +        for (int64_t t0 = ir1_start; t0 < ir1_end; t0 += 64) {
@@ -1974,8 +3735,16 @@ index c2826fc..a02ba79 100644
 +                ggml_trellis3_sgemm_tile_ptrs(
 +                    ne00, ir0_end - ir0_start, nt, dp,
 +                    src0_cur + ir0_start * nb01, nb01, s1p);
-+            } else {
++            } else if (type == GGML_TYPE_TRELLIS35) {
 +                ggml_trellis35_sgemm_tile_ptrs(
++                    ne00, ir0_end - ir0_start, nt, dp,
++                    src0_cur + ir0_start * nb01, nb01, s1p);
++            } else if (type == GGML_TYPE_TRELLIS25) {
++                ggml_trellis25_sgemm_tile_ptrs(
++                    ne00, ir0_end - ir0_start, nt, dp,
++                    src0_cur + ir0_start * nb01, nb01, s1p);
++            } else {
++                ggml_trellis35_256_sgemm_tile_ptrs(
 +                    ne00, ir0_end - ir0_start, nt, dp,
 +                    src0_cur + ir0_start * nb01, nb01, s1p);
 +            }
@@ -1987,10 +3756,10 @@ index c2826fc..a02ba79 100644
          for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
              for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 55f6255..e4726d2 100644
+index 55f6255..da23f0d 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -675,6 +675,10 @@ void ggml_compute_forward_add(
+@@ -675,6 +675,13 @@ void ggml_compute_forward_add(
              } break;
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
@@ -1998,10 +3767,13 @@ index 55f6255..e4726d2 100644
 +        case GGML_TYPE_Q16_H128:
 +        case GGML_TYPE_TRELLIS2:
 +        case GGML_TYPE_TRELLIS35:
++        case GGML_TYPE_Q16_H256:
++        case GGML_TYPE_TRELLIS25:
++        case GGML_TYPE_TRELLIS35_256:
          case GGML_TYPE_Q4_0:
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
-@@ -1132,6 +1136,10 @@ void ggml_compute_forward_add1(
+@@ -1132,6 +1139,13 @@ void ggml_compute_forward_add1(
              } break;
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
@@ -2009,10 +3781,13 @@ index 55f6255..e4726d2 100644
 +        case GGML_TYPE_Q16_H128:
 +        case GGML_TYPE_TRELLIS2:
 +        case GGML_TYPE_TRELLIS35:
++        case GGML_TYPE_Q16_H256:
++        case GGML_TYPE_TRELLIS25:
++        case GGML_TYPE_TRELLIS35_256:
          case GGML_TYPE_Q4_0:
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
-@@ -1264,6 +1272,10 @@ void ggml_compute_forward_acc(
+@@ -1264,6 +1278,13 @@ void ggml_compute_forward_acc(
          case GGML_TYPE_BF16:
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
@@ -2020,10 +3795,13 @@ index 55f6255..e4726d2 100644
 +        case GGML_TYPE_Q16_H128:
 +        case GGML_TYPE_TRELLIS2:
 +        case GGML_TYPE_TRELLIS35:
++        case GGML_TYPE_Q16_H256:
++        case GGML_TYPE_TRELLIS25:
++        case GGML_TYPE_TRELLIS35_256:
          case GGML_TYPE_Q4_0:
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
-@@ -4809,6 +4821,10 @@ void ggml_compute_forward_out_prod(
+@@ -4809,6 +4830,13 @@ void ggml_compute_forward_out_prod(
      switch (src0->type) {
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
@@ -2031,10 +3809,13 @@ index 55f6255..e4726d2 100644
 +        case GGML_TYPE_Q16_H128:
 +        case GGML_TYPE_TRELLIS2:
 +        case GGML_TYPE_TRELLIS35:
++        case GGML_TYPE_Q16_H256:
++        case GGML_TYPE_TRELLIS25:
++        case GGML_TYPE_TRELLIS35_256:
          case GGML_TYPE_Q4_0:
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
-@@ -5134,6 +5150,10 @@ void ggml_compute_forward_set(
+@@ -5134,6 +5162,13 @@ void ggml_compute_forward_set(
          case GGML_TYPE_BF16:
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
@@ -2042,10 +3823,13 @@ index 55f6255..e4726d2 100644
 +        case GGML_TYPE_Q16_H128:
 +        case GGML_TYPE_TRELLIS2:
 +        case GGML_TYPE_TRELLIS35:
++        case GGML_TYPE_Q16_H256:
++        case GGML_TYPE_TRELLIS25:
++        case GGML_TYPE_TRELLIS35_256:
          case GGML_TYPE_Q4_0:
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
-@@ -5360,6 +5380,10 @@ void ggml_compute_forward_get_rows(
+@@ -5360,6 +5395,13 @@ void ggml_compute_forward_get_rows(
      switch (src0->type) {
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
@@ -2053,10 +3837,13 @@ index 55f6255..e4726d2 100644
 +        case GGML_TYPE_Q16_H128:
 +        case GGML_TYPE_TRELLIS2:
 +        case GGML_TYPE_TRELLIS35:
++        case GGML_TYPE_Q16_H256:
++        case GGML_TYPE_TRELLIS25:
++        case GGML_TYPE_TRELLIS35_256:
          case GGML_TYPE_Q4_0:
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
-@@ -6121,6 +6145,10 @@ void ggml_compute_forward_clamp(
+@@ -6121,6 +6163,13 @@ void ggml_compute_forward_clamp(
          case GGML_TYPE_BF16:
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
@@ -2064,22 +3851,26 @@ index 55f6255..e4726d2 100644
 +        case GGML_TYPE_Q16_H128:
 +        case GGML_TYPE_TRELLIS2:
 +        case GGML_TYPE_TRELLIS35:
++        case GGML_TYPE_Q16_H256:
++        case GGML_TYPE_TRELLIS25:
++        case GGML_TYPE_TRELLIS35_256:
          case GGML_TYPE_Q4_0:
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index f04be52..b32ac59 100644
+index f04be52..bc3fb97 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
-@@ -14,6 +14,7 @@ extern "C" {
+@@ -14,6 +14,8 @@ extern "C" {
  // Quantization
  void quantize_row_q1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
  void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 +void quantize_row_q16_h128(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_q16_h256(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
  void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
  void quantize_row_q4_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
  void quantize_row_q5_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
-@@ -41,6 +42,16 @@ void quantize_row_iq4_xs (const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
+@@ -41,6 +43,22 @@ void quantize_row_iq4_xs (const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
  // Dot product
  void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
@@ -2089,18 +3880,24 @@ index f04be52..b32ac59 100644
 +void ggml_vec_dot_trellis2_q16_h128(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 +void ggml_trellis2_sgemm_tile(int n, int64_t nrows, int64_t ncols, float * GGML_RESTRICT dst_base, int64_t dst_stride_f, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1_base, size_t row_size);
 +void ggml_vec_dot_trellis35_q16_h128(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++void ggml_vec_dot_trellis25_q16_h256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++void ggml_vec_dot_trellis35_256_q16_h256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 +void ggml_trellis35_sgemm_tile(int n, int64_t nrows, int64_t ncols, float * GGML_RESTRICT dst_base, int64_t dst_stride_f, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1_base, size_t row_size);
 +void ggml_trellis35_sgemm_tile_ptrs(int n, int64_t nrows, int64_t ncols, float ** GGML_RESTRICT dst_ptrs, const char * GGML_RESTRICT src0_base, size_t nb01, const char ** GGML_RESTRICT src1_ptrs);
++void ggml_trellis25_sgemm_tile(int n, int64_t nrows, int64_t ncols, float * GGML_RESTRICT dst_base, int64_t dst_stride_f, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1_base, size_t row_size);
++void ggml_trellis25_sgemm_tile_ptrs(int n, int64_t nrows, int64_t ncols, float ** GGML_RESTRICT dst_ptrs, const char * GGML_RESTRICT src0_base, size_t nb01, const char ** GGML_RESTRICT src1_ptrs);
++void ggml_trellis35_256_sgemm_tile(int n, int64_t nrows, int64_t ncols, float * GGML_RESTRICT dst_base, int64_t dst_stride_f, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1_base, size_t row_size);
++void ggml_trellis35_256_sgemm_tile_ptrs(int n, int64_t nrows, int64_t ncols, float ** GGML_RESTRICT dst_ptrs, const char * GGML_RESTRICT src0_base, size_t nb01, const char ** GGML_RESTRICT src1_ptrs);
 +void ggml_trellis35_gemv_tile(int n, int64_t nrows, float * GGML_RESTRICT dst, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1);
 +void ggml_trellis2_gemv_tile(int n, int64_t nrows, float * GGML_RESTRICT dst, const char * GGML_RESTRICT src0_base, size_t nb01, const char * GGML_RESTRICT src1);
  void ggml_vec_dot_f8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 3586f67..7bf2557 100644
+index 3586f67..4e49ebf 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
-@@ -5525,6 +5525,22 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+@@ -5525,6 +5525,34 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
              {
                  VALIDATE_ROW_DATA_D_F16_IMPL(block_q2_0, data, nb);
              } break;
@@ -2120,10 +3917,22 @@ index 3586f67..7bf2557 100644
 +            {
 +                return true;
 +            } break;
++        case GGML_TYPE_Q16_H256:
++            {
++                return true;
++            } break;
++        case GGML_TYPE_TRELLIS25:
++            {
++                VALIDATE_ROW_DATA_D_F16_IMPL(block_trellis25, data, nb);
++            } break;
++        case GGML_TYPE_TRELLIS35_256:
++            {
++                VALIDATE_ROW_DATA_D_F16_IMPL(block_trellis35_256, data, nb);
++            } break;
          case GGML_TYPE_Q4_0:
              {
                  VALIDATE_ROW_DATA_D_F16_IMPL(block_q4_0, data, nb);
-@@ -5663,3 +5679,167 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+@@ -5663,3 +5691,315 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
  
      return true;
  }
@@ -2291,19 +4100,168 @@ index 3586f67..7bf2557 100644
 +        }
 +    }
 +}
++
++// ============================================================================
++// GGML_TYPE_Q16_H256, GGML_TYPE_TRELLIS25, GGML_TYPE_TRELLIS35_256 (Block-256)
++// ============================================================================
++static inline float trellis_sign_256(int i) {
++    return (((uint32_t)(i + 1) * 0x9E3779B9u) >> 31) ? -1.0f : 1.0f;
++}
++
++static inline void trellis_fwht_256(float * a) {
++    for (int len = 1; len < 256; len <<= 1) {
++        for (int i = 0; i < 256; i += (len << 1)) {
++            for (int j = 0; j < len; j++) {
++                float u = a[i + j];
++                float v = a[i + j + len];
++                a[i + j]       = u + v;
++                a[i + j + len] = u - v;
++            }
++        }
++    }
++    const float inv = 0.0625f; // 1.0f / sqrtf(256.0f)
++    for (int i = 0; i < 256; i++) a[i] *= inv;
++}
++
++static inline int16_t trellis256_decode_wa(uint16_t st) {
++    uint16_t h = (uint16_t)(st * TRELLIS256_MULT16);
++    h ^= (uint16_t)(h >> 7);
++    return (int16_t)TRELLIS3_GAUSS_Q16[h & 0x0Fu] + (int16_t)TRELLIS3_GAUSS_Q16[(h >> 8) & 0x0Fu];
++}
++
++static inline int16_t trellis256_decode_wb(uint16_t st) {
++    uint16_t h = (uint16_t)(st * TRELLIS256_MULT16);
++    h ^= (uint16_t)(h >> 7);
++    return (int16_t)TRELLIS3_GAUSS_Q16[(h >> 4) & 0x0Fu] + (int16_t)TRELLIS3_GAUSS_Q16[(h >> 12) & 0x0Fu];
++}
++
++void quantize_row_q16_h256_ref(const float * GGML_RESTRICT x, block_q16_h256 * GGML_RESTRICT y, int64_t k) {
++    assert(k % QK_TRELLIS256 == 0);
++    const int64_t nb = k / QK_TRELLIS256;
++    float buf[QK_TRELLIS256];
++    for (int64_t i = 0; i < nb; i++) {
++        const float * xb = x + i * QK_TRELLIS256;
++        for (int j = 0; j < QK_TRELLIS256; j++) {
++            buf[j] = xb[j] * trellis_sign_256(j);
++        }
++        trellis_fwht_256(buf);
++        float amax = 0.0f;
++        for (int j = 0; j < QK_TRELLIS256; j++) {
++            float a = fabsf(buf[j]);
++            if (a > amax) amax = a;
++        }
++        const float d = amax / 84.0f;
++        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
++        y[i].d = d;
++        int32_t sumq = 0;
++        for (int j = 0; j < QK_TRELLIS256; j++) {
++            int v = (int)lrintf(buf[j] * id);
++            if (v >  84) v =  84;
++            if (v < -84) v = -84;
++            y[i].qs[j] = (int8_t)v;
++            sumq += v;
++        }
++        y[i].sum_q96 = 96 * sumq;
++        memset(y[i].pad, 0, sizeof(y[i].pad));
++    }
++}
++
++void dequantize_row_q16_h256(const block_q16_h256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    assert(k % QK_TRELLIS256 == 0);
++    const int64_t nb = k / QK_TRELLIS256;
++    float buf[QK_TRELLIS256];
++    for (int64_t i = 0; i < nb; i++) {
++        const float d = x[i].d;
++        for (int j = 0; j < QK_TRELLIS256; j++) buf[j] = (float)x[i].qs[j] * d;
++        trellis_fwht_256(buf);
++        for (int j = 0; j < QK_TRELLIS256; j++) y[i * QK_TRELLIS256 + j] = buf[j] * trellis_sign_256(j);
++    }
++}
++
++void dequantize_row_trellis25(const block_trellis25 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    assert(k % QK_TRELLIS256 == 0);
++    const int64_t nb = k / QK_TRELLIS256;
++    float buf[QK_TRELLIS256];
++    uint16_t st[32];
++    for (int lane = 0; lane < 32; lane++) st[lane] = TRELLIS256_INIT_STATE;
++    for (int64_t i = 0; i < nb; i++) {
++        const float d = GGML_FP16_TO_FP32(x[i].d);
++        const uint8_t * qs = x[i].qs;
++        for (int lane = 0; lane < 32; lane++) {
++            uint16_t lo  = (uint16_t)qs[2 * lane] | ((uint16_t)qs[2 * lane + 1] << 8);
++            uint16_t hi4 = (lane < 16) ? (uint16_t)(qs[64 + lane] & 0x0Fu) : (uint16_t)(qs[64 + lane - 16] >> 4);
++            uint16_t syms[4] = {
++                (uint16_t)(lo & 0x1Fu),
++                (uint16_t)((lo >> 5) & 0x1Fu),
++                (uint16_t)((lo >> 10) & 0x1Fu),
++                (uint16_t)(((lo >> 15) | (hi4 << 1)) & 0x1Fu)
++            };
++            for (int s = 0; s < 4; s++) {
++                st[lane] = (uint16_t)(((st[lane] << 5) | syms[s]) & TRELLIS256_STATE_MASK);
++                uint16_t h = (uint16_t)(st[lane] * TRELLIS256_MULT16);
++                h ^= (uint16_t)(h >> 7);
++                int16_t wa = (int16_t)TRELLIS3_GAUSS_Q16[h & 0x0Fu] + (int16_t)TRELLIS3_GAUSS_Q16[(h >> 8) & 0x0Fu];
++                int16_t wb = (int16_t)TRELLIS3_GAUSS_Q16[(h >> 4) & 0x0Fu] + (int16_t)TRELLIS3_GAUSS_Q16[(h >> 12) & 0x0Fu];
++                buf[s * 64 + lane]      = (float)wa * d;
++                buf[s * 64 + 32 + lane] = (float)wb * d;
++            }
++        }
++        trellis_fwht_256(buf);
++        for (int j = 0; j < QK_TRELLIS256; j++) {
++            y[i * QK_TRELLIS256 + j] = buf[j] * trellis_sign_256(j);
++        }
++    }
++}
++
++void dequantize_row_trellis35_256(const block_trellis35_256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    assert(k % QK_TRELLIS256 == 0);
++    const int64_t nb = k / QK_TRELLIS256;
++    float buf[QK_TRELLIS256];
++    uint16_t st[32];
++    for (int lane = 0; lane < 32; lane++) st[lane] = TRELLIS256_INIT_STATE;
++    for (int64_t i = 0; i < nb; i++) {
++        const float d = GGML_FP16_TO_FP32(x[i].d);
++        const uint8_t * qs = x[i].qs;
++        for (int lane = 0; lane < 32; lane++) {
++            uint16_t lo  = (uint16_t)qs[2 * lane] | ((uint16_t)qs[2 * lane + 1] << 8);
++            uint16_t b2  = (uint16_t)qs[64 + lane];
++            uint16_t hi4 = (lane < 16) ? (uint16_t)(qs[96 + lane] & 0x0Fu) : (uint16_t)(qs[96 + lane - 16] >> 4);
++            uint16_t syms[4] = {
++                (uint16_t)(lo & 0x7Fu),
++                (uint16_t)((lo >> 7) & 0x7Fu),
++                (uint16_t)(((lo >> 14) | (b2 << 2)) & 0x7Fu),
++                (uint16_t)(((b2 >> 5)  | (hi4 << 3)) & 0x7Fu)
++            };
++            for (int s = 0; s < 4; s++) {
++                st[lane] = (uint16_t)(((st[lane] << 7) | syms[s]) & TRELLIS256_STATE_MASK);
++                uint16_t h = (uint16_t)(st[lane] * TRELLIS256_MULT16);
++                h ^= (uint16_t)(h >> 7);
++                int16_t wa = (int16_t)TRELLIS3_GAUSS_Q16[h & 0x0Fu] + (int16_t)TRELLIS3_GAUSS_Q16[(h >> 8) & 0x0Fu];
++                int16_t wb = (int16_t)TRELLIS3_GAUSS_Q16[(h >> 4) & 0x0Fu] + (int16_t)TRELLIS3_GAUSS_Q16[(h >> 12) & 0x0Fu];
++                buf[s * 64 + lane]      = (float)wa * d;
++                buf[s * 64 + 32 + lane] = (float)wb * d;
++            }
++        }
++        trellis_fwht_256(buf);
++        for (int j = 0; j < QK_TRELLIS256; j++) {
++            y[i * QK_TRELLIS256 + j] = buf[j] * trellis_sign_256(j);
++        }
++    }
++}
 diff --git a/ggml/src/ggml-quants.h b/ggml/src/ggml-quants.h
-index ca36d13..070eb66 100644
+index ca36d13..e2afb8b 100644
 --- a/ggml/src/ggml-quants.h
 +++ b/ggml/src/ggml-quants.h
-@@ -16,6 +16,7 @@ extern "C" {
+@@ -16,6 +16,8 @@ extern "C" {
  // Quantization
  GGML_API void quantize_row_q1_0_ref(const float * GGML_RESTRICT x, block_q1_0 * GGML_RESTRICT y, int64_t k);
  GGML_API void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * GGML_RESTRICT y, int64_t k);
 +GGML_API void quantize_row_q16_h128_ref(const float * GGML_RESTRICT x, block_q16_h128 * GGML_RESTRICT y, int64_t k);
++GGML_API void quantize_row_q16_h256_ref(const float * GGML_RESTRICT x, block_q16_h256 * GGML_RESTRICT y, int64_t k);
  GGML_API void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k);
  GGML_API void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k);
  GGML_API void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int64_t k);
-@@ -46,6 +47,10 @@ GGML_API void quantize_row_iq2_s_ref  (const float * GGML_RESTRICT x, block_iq2_
+@@ -46,6 +48,13 @@ GGML_API void quantize_row_iq2_s_ref  (const float * GGML_RESTRICT x, block_iq2_
  // Dequantization
  GGML_API void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
@@ -2311,20 +4269,33 @@ index ca36d13..070eb66 100644
 +GGML_API void dequantize_row_trellis2(const block_trellis2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 +GGML_API void dequantize_row_trellis35(const block_trellis35 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 +GGML_API void dequantize_row_q16_h128(const block_q16_h128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_q16_h256(const block_q16_h256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_trellis25(const block_trellis25 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_trellis35_256(const block_trellis35_256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q5_0(const block_q5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 5b30f02..2783edb 100644
+index 5b30f02..18dc06c 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -953,6 +953,21 @@ struct vk_device_struct {
+@@ -953,6 +953,31 @@ struct vk_device_struct {
      vk_pipeline pipeline_cumsum_multipass1_f32;
      vk_pipeline pipeline_cumsum_multipass2_f32;
      vk_pipeline pipeline_argmax_f32;
 +    vk_buffer trellis_lut_buf = nullptr;
 +    vk_pipeline pipeline_trellis_fwht128;
 +    vk_pipeline pipeline_trellis_fwht128_f16;
++    vk_pipeline pipeline_trellis_fwht256;
++    vk_pipeline pipeline_trellis_fwht256_f16;
++    vk_pipeline pipeline_mul_mat_trellis256_25_bm1;
++    vk_pipeline pipeline_mul_mat_trellis256_25_bm8;
++    vk_pipeline pipeline_mul_mat_id_trellis256_25;
++    vk_pipeline pipeline_dequant_trellis256_25_f16;
++    vk_pipeline pipeline_mul_mat_trellis256_35_bm1;
++    vk_pipeline pipeline_mul_mat_trellis256_35_bm8;
++    vk_pipeline pipeline_mul_mat_id_trellis256_35;
++    vk_pipeline pipeline_dequant_trellis256_35_f16;
 +    vk_pipeline pipeline_mul_mat_trellis35_bm1;
 +    vk_pipeline pipeline_mul_mat_trellis35_bm8;
 +    vk_pipeline pipeline_mul_mat_id_trellis35;
@@ -2341,10 +4312,10 @@ index 5b30f02..2783edb 100644
      vk_pipeline pipeline_dsv4_hc_comb_f32;
      vk_pipeline pipeline_dsv4_hc_pre_f32;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 8347cd1..1bc355e 100644
+index 8347cd1..4c87b1b 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -3583,6 +3583,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3583,6 +3583,33 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      }
  
      ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
@@ -2352,6 +4323,16 @@ index 8347cd1..1bc355e 100644
 +        const bool use_shuf = (device->vendor_id != VK_VENDOR_ID_INTEL) && (device->subgroup_size >= 32u);
 +        ggml_vk_create_pipeline(device, device->pipeline_trellis_fwht128,       "trellis_fwht128",       trellis_fwht128_len,       trellis_fwht128_data,       "main", 2,  9 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_trellis_fwht128_f16,   "trellis_fwht128_f16",   trellis_fwht128_f16_len,   trellis_fwht128_f16_data,   "main", 2,  9 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_trellis_fwht256,       "trellis_fwht256",       trellis_fwht256_len,       trellis_fwht256_data,       "main", 2,  9 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_trellis_fwht256_f16,   "trellis_fwht256_f16",   trellis_fwht256_f16_len,   trellis_fwht256_f16_data,   "main", 2,  9 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis256_25_bm1, "mul_mat_trellis256_25_bm1", use_shuf ? mul_mat_trellis256_25_bm1_len : mul_mat_trellis256_25_bm1_shmem_len, use_shuf ? mul_mat_trellis256_25_bm1_data : mul_mat_trellis256_25_bm1_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis256_25_bm8, "mul_mat_trellis256_25_bm8", use_shuf ? mul_mat_trellis256_25_bm8_len : mul_mat_trellis256_25_bm8_shmem_len, use_shuf ? mul_mat_trellis256_25_bm8_data : mul_mat_trellis256_25_bm8_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_trellis256_25,  "mul_mat_id_trellis256_25",  use_shuf ? mul_mat_id_trellis256_25_len  : mul_mat_id_trellis256_25_shmem_len,  use_shuf ? mul_mat_id_trellis256_25_data  : mul_mat_id_trellis256_25_shmem_data,  "main", 5, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_trellis256_25_f16, "dequant_trellis256_25_f16", dequant_trellis256_25_f16_len, dequant_trellis256_25_f16_data, "main", 3,  8 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis256_35_bm1, "mul_mat_trellis256_35_bm1", use_shuf ? mul_mat_trellis256_35_bm1_len : mul_mat_trellis256_35_bm1_shmem_len, use_shuf ? mul_mat_trellis256_35_bm1_data : mul_mat_trellis256_35_bm1_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis256_35_bm8, "mul_mat_trellis256_35_bm8", use_shuf ? mul_mat_trellis256_35_bm8_len : mul_mat_trellis256_35_bm8_shmem_len, use_shuf ? mul_mat_trellis256_35_bm8_data : mul_mat_trellis256_35_bm8_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_trellis256_35,  "mul_mat_id_trellis256_35",  use_shuf ? mul_mat_id_trellis256_35_len  : mul_mat_id_trellis256_35_shmem_len,  use_shuf ? mul_mat_id_trellis256_35_data  : mul_mat_id_trellis256_35_shmem_data,  "main", 5, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_trellis256_35_f16, "dequant_trellis256_35_f16", dequant_trellis256_35_f16_len, dequant_trellis256_35_f16_data, "main", 3,  8 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis35_bm1, "mul_mat_trellis35_bm1", use_shuf ? mul_mat_trellis35_bm1_len : mul_mat_trellis35_bm1_shmem_len, use_shuf ? mul_mat_trellis35_bm1_data : mul_mat_trellis35_bm1_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_trellis35_bm8, "mul_mat_trellis35_bm8", use_shuf ? mul_mat_trellis35_bm8_len : mul_mat_trellis35_bm8_shmem_len, use_shuf ? mul_mat_trellis35_bm8_data : mul_mat_trellis35_bm8_shmem_data, "main", 4, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_trellis35,  "mul_mat_id_trellis35",  use_shuf ? mul_mat_id_trellis35_len  : mul_mat_id_trellis35_shmem_len,  use_shuf ? mul_mat_id_trellis35_data  : mul_mat_id_trellis35_shmem_data,  "main", 5, 19 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
@@ -2368,7 +4349,7 @@ index 8347cd1..1bc355e 100644
  
      ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
      ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
-@@ -7413,11 +7430,355 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+@@ -7413,11 +7440,371 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
      ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
  }
  
@@ -2392,7 +4373,12 @@ index 8347cd1..1bc355e 100644
 +};
 +
 +static inline bool ggml_vk_is_trellis_type(ggml_type t) {
-+    return t == GGML_TYPE_TRELLIS35 || t == GGML_TYPE_TRELLIS2 || t == GGML_TYPE_TRELLIS3;
++    return t == GGML_TYPE_TRELLIS35 || t == GGML_TYPE_TRELLIS2 || t == GGML_TYPE_TRELLIS3 ||
++           t == GGML_TYPE_TRELLIS25 || t == GGML_TYPE_TRELLIS35_256;
++}
++
++static inline bool ggml_vk_is_trellis256_type(ggml_type t) {
++    return t == GGML_TYPE_TRELLIS25 || t == GGML_TYPE_TRELLIS35_256;
 +}
 +
 +static inline uint32_t ggml_vk_trellis_persist_gx(const vk_device & device, uint32_t num_tiles) {
@@ -2460,7 +4446,7 @@ index 8347cd1..1bc355e 100644
 +    const uint32_t ne03 = (uint32_t)src0->ne[3];
 +    const uint32_t ne12 = (uint32_t)src1->ne[2];
 +    const uint32_t ne13 = (uint32_t)src1->ne[3];
-+    const uint32_t nb   = K / 128u;
++    const uint32_t nb   = K / (ggml_vk_is_trellis256_type(src0->type) ? 256u : 128u);
 +    const uint32_t total_b_rows = N * ne12 * ne13;
 +    vk_subbuffer d_Lut = ggml_vk_get_trellis_lut(ctx->device, src0->type);
 +
@@ -2481,10 +4467,13 @@ index 8347cd1..1bc355e 100644
 +            const uint64_t max_rng = ctx->device->properties.limits.maxStorageBufferRange;
 +
 +            if (x_sz <= max_rng && y_sz <= max_rng && split_k_sz <= max_rng) {
-+                vk_pipeline p_fwht = ctx->device->pipeline_trellis_fwht128_f16;
++                vk_pipeline p_fwht = ggml_vk_is_trellis256_type(src0->type) ? ctx->device->pipeline_trellis_fwht256_f16
++                                                                             : ctx->device->pipeline_trellis_fwht128_f16;
 +                vk_pipeline p_deq  = (src0->type == GGML_TYPE_TRELLIS35) ? ctx->device->pipeline_dequant_trellis35_f16
 +                                   : (src0->type == GGML_TYPE_TRELLIS2)  ? ctx->device->pipeline_dequant_trellis2_f16
-+                                                                         : ctx->device->pipeline_dequant_trellis3_f16;
++                                   : (src0->type == GGML_TYPE_TRELLIS3)  ? ctx->device->pipeline_dequant_trellis3_f16
++                                   : (src0->type == GGML_TYPE_TRELLIS25) ? ctx->device->pipeline_dequant_trellis256_25_f16
++                                                                         : ctx->device->pipeline_dequant_trellis256_35_f16;
 +                if (ctx->prealloc_size_x < x_sz) {
 +                    ctx->prealloc_size_x = x_sz;
 +                    ggml_vk_preallocate_buffers(ctx, subctx);
@@ -2569,14 +4558,19 @@ index 8347cd1..1bc355e 100644
 +    // GEMV (N=1) and small-batch (N=2..15 or batched 3D/4D) path
 +    const uint64_t y_sz = (uint64_t)total_b_rows * K * sizeof(float);
 +    const bool use_bm8 = (N >= 2u);
-+    vk_pipeline p_fwht = ctx->device->pipeline_trellis_fwht128;
++    vk_pipeline p_fwht = ggml_vk_is_trellis256_type(src0->type) ? ctx->device->pipeline_trellis_fwht256
++                                                                 : ctx->device->pipeline_trellis_fwht128;
 +    vk_pipeline p_mm   = nullptr;
 +    if (src0->type == GGML_TYPE_TRELLIS35) {
 +        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis35_bm8 : ctx->device->pipeline_mul_mat_trellis35_bm1;
 +    } else if (src0->type == GGML_TYPE_TRELLIS2) {
 +        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis2_bm8 : ctx->device->pipeline_mul_mat_trellis2_bm1;
-+    } else {
++    } else if (src0->type == GGML_TYPE_TRELLIS3) {
 +        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis3_bm8 : ctx->device->pipeline_mul_mat_trellis3_bm1;
++    } else if (src0->type == GGML_TYPE_TRELLIS25) {
++        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis256_25_bm8 : ctx->device->pipeline_mul_mat_trellis256_25_bm1;
++    } else {
++        p_mm = use_bm8 ? ctx->device->pipeline_mul_mat_trellis256_35_bm8 : ctx->device->pipeline_mul_mat_trellis256_35_bm1;
 +    }
 +
 +    if (ctx->prealloc_size_y < y_sz) {
@@ -2645,15 +4639,18 @@ index 8347cd1..1bc355e 100644
 +    const uint32_t ne11 = (uint32_t)src1->ne[1];
 +    const uint32_t ne12 = (uint32_t)src1->ne[2];
 +    const uint32_t n_exp_used = (uint32_t)src2->ne[0];
-+    const uint32_t nb   = K / 128u;
++    const uint32_t nb   = K / (ggml_vk_is_trellis256_type(src0->type) ? 256u : 128u);
 +    const uint32_t total_b_rows = ne11 * ne12;
 +    const uint64_t y_sz = (uint64_t)total_b_rows * K * sizeof(float);
 +    vk_subbuffer d_Lut = ggml_vk_get_trellis_lut(ctx->device, src0->type);
 +
-+    vk_pipeline p_fwht = ctx->device->pipeline_trellis_fwht128;
++    vk_pipeline p_fwht = ggml_vk_is_trellis256_type(src0->type) ? ctx->device->pipeline_trellis_fwht256
++                                                                 : ctx->device->pipeline_trellis_fwht128;
 +    vk_pipeline p_mm   = (src0->type == GGML_TYPE_TRELLIS35) ? ctx->device->pipeline_mul_mat_id_trellis35
 +                       : (src0->type == GGML_TYPE_TRELLIS2)  ? ctx->device->pipeline_mul_mat_id_trellis2
-+                                                             : ctx->device->pipeline_mul_mat_id_trellis3;
++                       : (src0->type == GGML_TYPE_TRELLIS3)  ? ctx->device->pipeline_mul_mat_id_trellis3
++                       : (src0->type == GGML_TYPE_TRELLIS25) ? ctx->device->pipeline_mul_mat_id_trellis256_25
++                                                             : ctx->device->pipeline_mul_mat_id_trellis256_35;
 +
 +    if (ctx->prealloc_size_y < y_sz) {
 +        ctx->prealloc_size_y = y_sz;
@@ -2724,7 +4721,7 @@ index 8347cd1..1bc355e 100644
  
      // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
      // where the M dimension is very large.
-@@ -8093,6 +8454,10 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -8093,6 +8480,10 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
      ggml_tensor * src1 = dst->src[1];
      ggml_tensor * src2 = dst->src[2];
      VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
@@ -2735,7 +4732,7 @@ index 8347cd1..1bc355e 100644
      if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
          ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
      } else {
-@@ -13766,6 +14131,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+@@ -13766,6 +14157,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
      if (!ggml_can_fuse(cgraph, node_idx, ops)) {
          return false;
      }
@@ -2746,15 +4743,16 @@ index 8347cd1..1bc355e 100644
  
      if ((ops.size() == 2 || ops.size() == 3 || ops.size() == 4) &&
          ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
-@@ -15699,6 +16068,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -15699,6 +16094,19 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                  if (ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                      return false;
                  }
 +                if (ggml_vk_is_trellis_type(src0_type)) {
++                    const uint32_t qk = ggml_vk_is_trellis256_type(src0_type) ? 256u : 128u;
 +                    if (!device->fp16 || !device->subgroup_shuffle || op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
 +                        return false;
 +                    }
-+                    if (op->src[0]->ne[0] % 128 != 0 || !ggml_vk_dim01_contiguous(op->src[0])) {
++                    if (op->src[0]->ne[0] % qk != 0 || !ggml_vk_dim01_contiguous(op->src[0])) {
 +                        return false;
 +                    }
 +                    if (op->op == GGML_OP_MUL_MAT_ID && (op->src[0]->ne[3] != 1 || op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1)) {
@@ -2765,7 +4763,7 @@ index 8347cd1..1bc355e 100644
                  switch (src0_type) {
                      case GGML_TYPE_F32:
                      case GGML_TYPE_F16:
-@@ -16703,6 +17084,7 @@ vk_device_struct::~vk_device_struct() {
+@@ -16703,6 +17111,7 @@ vk_device_struct::~vk_device_struct() {
      device.destroyFence(fence);
  
      ggml_vk_destroy_buffer(sync_staging);
@@ -2773,6 +4771,131 @@ index 8347cd1..1bc355e 100644
  
      if (compute_queue) compute_queue->cmd_pool.destroy(device);
      if (transfer_queue) transfer_queue->cmd_pool.destroy(device);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis256_f16.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis256_f16.comp
+new file mode 100644
+index 0000000..d41bb93
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis256_f16.comp
+@@ -0,0 +1,119 @@
++#version 450
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_control_flow_attributes : enable
++
++#ifndef TRELLIS_FMT
++#define TRELLIS_FMT 35
++#endif
++
++#define RN 2
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly  buffer DataA { uint16_t  data[]; } data_a;
++layout(binding = 1) writeonly buffer DataX { float16_t data[]; } data_x;
++layout(binding = 2) readonly  buffer DataL { f16vec4   data[]; } data_lut;
++
++layout(push_constant) uniform PushConstants {
++    uint K;
++    uint M;
++    uint nb;
++    uint a_offset;
++    uint ne02;
++    uint a_nb1_u16;
++    uint a_nb2_u16;
++    uint a_nb3_u16;
++} pc;
++
++shared f16vec2 st_lut[4096];
++
++void main() {
++    const uint tid = gl_LocalInvocationID.x;
++    const uint l   = tid & 31u;
++    const uint rz  = tid >> 5u;
++
++    [[unroll]] for (uint i = tid; i < 2048u; i += 256u) {
++        const f16vec4 v = data_lut.data[i];
++        st_lut[i * 2u]      = v.xy;
++        st_lut[i * 2u + 1u] = v.zw;
++    }
++    barrier();
++
++    const uint batch   = gl_WorkGroupID.y;
++    const uint i03     = batch / pc.ne02;
++    const uint i02     = batch - i03 * pc.ne02;
++    const uint a_bbase = pc.a_offset + i03 * pc.a_nb3_u16 + i02 * pc.a_nb2_u16;
++    const uint x_bbase = batch * pc.M * pc.K;
++
++    const uint rows_per_wg = 8u * uint(RN);
++    const uint num_m_tiles = (pc.M + rows_per_wg - 1u) / rows_per_wg;
++
++    for (uint tile_m = gl_WorkGroupID.x; tile_m < num_m_tiles; tile_m += gl_NumWorkGroups.x) {
++        const uint row0 = (tile_m * 8u + rz) * uint(RN);
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            const uint row = row0 + r;
++            if (row >= pc.M) break;
++            const uint a_rbase = a_bbase + row * pc.a_nb1_u16;
++            const uint x_rbase = x_bbase + row * pc.K;
++            uint s = 55u;
++
++            for (uint b = 0u; b < pc.nb; ++b) {
++                const uint x_off = x_rbase + b * 256u + l;
++#if TRELLIS_FMT == 35
++                const uint blk = a_rbase + b * 57u;
++                const float16_t d = float16_t(unpackHalf2x16(uint(data_a.data[blk])).x);
++                const uint lo  = uint(data_a.data[blk + 1u + l]);
++                const uint b2  = (uint(data_a.data[blk + 33u + (l >> 1u)]) >> ((l & 1u) << 3u)) & 0xFFu;
++                const uint hi4 = (uint(data_a.data[blk + 49u + ((l & 15u) >> 1u)]) >> (((l & 1u) << 3u) + ((l >> 4u) << 2u))) & 0xFu;
++
++                s = ((s << 7u) | (lo & 0x7Fu)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s] * d;
++                data_x.data[x_off +   0u] = w0.x;
++                data_x.data[x_off +  32u] = w0.y;
++
++                s = ((s << 7u) | ((lo >> 7u) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s] * d;
++                data_x.data[x_off +  64u] = w1.x;
++                data_x.data[x_off +  96u] = w1.y;
++
++                s = ((s << 7u) | (((lo >> 14u) | (b2 << 2u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s] * d;
++                data_x.data[x_off + 128u] = w2.x;
++                data_x.data[x_off + 160u] = w2.y;
++
++                s = ((s << 7u) | (((b2 >> 5u) | (hi4 << 3u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s] * d;
++                data_x.data[x_off + 192u] = w3.x;
++                data_x.data[x_off + 224u] = w3.y;
++#else // TRELLIS_FMT == 25
++                const uint blk  = a_rbase + b * 41u;
++                const float16_t d = float16_t(unpackHalf2x16(uint(data_a.data[blk])).x);
++                const uint lo   = uint(data_a.data[blk + 1u + l]);
++                const uint hi_w = uint(data_a.data[blk + 33u + ((l & 15u) >> 1u)]);
++                const uint hi4  = (hi_w >> (((l & 1u) << 3u) + ((l >> 4u) << 2u))) & 0xFu;
++
++                s = ((s << 5u) | (lo & 31u)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s] * d;
++                data_x.data[x_off +   0u] = w0.x;
++                data_x.data[x_off +  32u] = w0.y;
++
++                s = ((s << 5u) | ((lo >> 5u) & 31u)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s] * d;
++                data_x.data[x_off +  64u] = w1.x;
++                data_x.data[x_off +  96u] = w1.y;
++
++                s = ((s << 5u) | ((lo >> 10u) & 31u)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s] * d;
++                data_x.data[x_off + 128u] = w2.x;
++                data_x.data[x_off + 160u] = w2.y;
++
++                s = ((s << 5u) | (((lo >> 15u) | (hi4 << 1u)) & 31u)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s] * d;
++                data_x.data[x_off + 192u] = w3.x;
++                data_x.data[x_off + 224u] = w3.y;
++#endif
++            }
++        }
++    }
++}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis_f16.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_trellis_f16.comp
 new file mode 100644
 index 0000000..8730651
@@ -3398,6 +5521,372 @@ index 0000000..99eb259
 +#endif
 +    }
 +}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_trellis256.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_trellis256.comp
+new file mode 100644
+index 0000000..f7281e1
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_trellis256.comp
+@@ -0,0 +1,360 @@
++#version 450
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_control_flow_attributes : enable
++
++#ifndef TRELLIS_FMT
++#define TRELLIS_FMT 35
++#endif
++#ifndef BM
++#define BM 1
++#endif
++#ifndef IS_MOE
++#define IS_MOE 0
++#endif
++#ifndef USE_SHUFFLE
++#define USE_SHUFFLE 1
++#endif
++#if IS_MOE
++// MOE path always uses BM = 1
++#undef BM
++#define BM 1
++#endif
++#if USE_SHUFFLE
++#extension GL_KHR_shader_subgroup_shuffle : require
++#endif
++
++#if BM == 1
++#define RN 2
++#else
++#define RN 1
++#endif
++
++// 1D workgroup (256 threads) = 32 trellis lanes x 8 row-groups.
++// All 32 lanes walk the same row from b = 0 to nb-1, so no K-splitting is needed.
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly  buffer DataA { uint16_t data[]; } data_a;
++layout(binding = 1) readonly  buffer DataB { float    data[]; } data_b;
++layout(binding = 2) writeonly buffer DataD { float    data[]; } data_d;
++layout(binding = 3) readonly  buffer DataL { f16vec4  data[]; } data_lut;
++#if IS_MOE
++layout(binding = 4) readonly  buffer DataI { int      data[]; } data_ids;
++#endif
++
++layout(push_constant) uniform PushConstants {
++    uint K;
++    uint M;
++    uint N;
++    uint nb;
++    uint a_offset;
++    uint d_offset;
++    uint ne02;
++    uint ne11;
++    uint ne12;
++    uint r2;
++    uint r3;
++    uint a_nb1_u16;
++    uint a_nb2_u16;
++    uint a_nb3_u16;
++    uint d_nb1;
++    uint d_nb2;
++    uint d_nb3;
++    uint ids_offset;
++    uint ids_nb1;
++} pc;
++
++shared f16vec2 st_lut[4096];
++#if !USE_SHUFFLE
++// Portable shared-memory reduction buffer (used on Intel Mesa ANV / GPUs without subgroup shuffle)
++shared float rbuf[8][RN][32];
++#endif
++
++#if USE_SHUFFLE
++float reduce32_shuffle(float v) {
++    v += subgroupShuffleXor(v, 16u);
++    v += subgroupShuffleXor(v,  8u);
++    v += subgroupShuffleXor(v,  4u);
++    v += subgroupShuffleXor(v,  2u);
++    v += subgroupShuffleXor(v,  1u);
++    return v;
++}
++#endif
++
++void main() {
++    const uint tid   = gl_LocalInvocationID.x; // 0..255
++    const uint l     = tid & 31u;              // 0..31 (trellis lane)
++    const uint rz    = tid >> 5u;              // 0..7  (8 row-groups)
++
++    // Coalesced copy of precomputed LUT into on-chip LDS ONCE per persistent WG.
++    [[unroll]] for (uint i = tid; i < 2048u; i += 256u) {
++        const f16vec4 v = data_lut.data[i];
++        st_lut[i * 2u]      = v.xy;
++        st_lut[i * 2u + 1u] = v.zw;
++    }
++    barrier();
++
++#if IS_MOE
++    const uint e_idx = gl_WorkGroupID.y;
++    const uint t_idx = gl_WorkGroupID.z;
++    const int exp_id = data_ids.data[pc.ids_offset + t_idx * pc.ids_nb1 + e_idx];
++    const bool valid_exp = (exp_id >= 0) && (uint(exp_id) < pc.ne02);
++    const uint safe_exp  = valid_exp ? uint(exp_id) : 0u;
++    const uint a_batch_base = pc.a_offset + safe_exp * pc.a_nb2_u16;
++    const uint b_col_idx = t_idx * pc.ne11 + (e_idx % pc.ne11);
++    const uint b_base0   = b_col_idx * pc.K;
++    const uint d_base    = pc.d_offset + t_idx * pc.d_nb2 + e_idx * pc.d_nb1;
++#else
++    const uint col0  = gl_WorkGroupID.y * uint(BM);
++    const uint batch = gl_WorkGroupID.z;
++    const uint i13   = batch / pc.ne12;
++    const uint i12   = batch - i13 * pc.ne12;
++    const uint i03   = i13 / pc.r3;
++    const uint i02   = i12 / pc.r2;
++    const uint a_batch_base = pc.a_offset + i03 * pc.a_nb3_u16 + i02 * pc.a_nb2_u16;
++    const uint b_batch_base = batch * pc.N * pc.K;
++    const uint d_batch_base = pc.d_offset + i13 * pc.d_nb3 + i12 * pc.d_nb2;
++    uint b_col_base[BM];
++    [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++        const uint cm = min(col0 + m, pc.N - 1u);
++        b_col_base[m] = b_batch_base + cm * pc.K;
++    }
++#endif
++
++    const uint rows_per_wg = 8u * uint(RN);
++    const uint num_m_tiles = (pc.M + rows_per_wg - 1u) / rows_per_wg;
++
++    for (uint tile_m = gl_WorkGroupID.x; tile_m < num_m_tiles; tile_m += gl_NumWorkGroups.x) {
++        const uint row0 = (tile_m * 8u + rz) * uint(RN);
++
++        uint a_row_base[RN];
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            const uint srow = min(row0 + r, pc.M - 1u);
++            a_row_base[r] = a_batch_base + srow * pc.a_nb1_u16;
++        }
++
++        float acc[BM][RN];
++        uint st[RN];
++        [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                acc[m][r] = 0.0;
++            }
++        }
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            st[r] = 55u;
++        }
++
++        for (uint b = 0u; b < pc.nb; ++b) {
++            const uint blk_off = b * 256u + l;
++#if BM == 1
++#if IS_MOE
++            const uint b_off = b_base0 + blk_off;
++#else
++            const uint b_off = b_col_base[0] + blk_off;
++#endif
++            const float bv0 = data_b.data[b_off +   0u];
++            const float bv1 = data_b.data[b_off +  32u];
++            const float bv2 = data_b.data[b_off +  64u];
++            const float bv3 = data_b.data[b_off +  96u];
++            const float bv4 = data_b.data[b_off + 128u];
++            const float bv5 = data_b.data[b_off + 160u];
++            const float bv6 = data_b.data[b_off + 192u];
++            const float bv7 = data_b.data[b_off + 224u];
++
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++#if TRELLIS_FMT == 35
++                const uint blk = a_row_base[r] + b * 57u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint lo  = uint(data_a.data[blk + 1u + l]);
++                const uint b2  = (uint(data_a.data[blk + 33u + (l >> 1u)]) >> ((l & 1u) << 3u)) & 0xFFu;
++                const uint hi4 = (uint(data_a.data[blk + 49u + ((l & 15u) >> 1u)]) >> (((l & 1u) << 3u) + ((l >> 4u) << 2u))) & 0xFu;
++
++                uint s = st[r];
++                s = ((s << 7u) | (lo & 0x7Fu)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s];
++                float bacc = fma(float(w0.y), bv1, float(w0.x) * bv0);
++
++                s = ((s << 7u) | ((lo >> 7u) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s];
++                bacc = fma(float(w1.x), bv2, bacc);
++                bacc = fma(float(w1.y), bv3, bacc);
++
++                s = ((s << 7u) | (((lo >> 14u) | (b2 << 2u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s];
++                bacc = fma(float(w2.x), bv4, bacc);
++                bacc = fma(float(w2.y), bv5, bacc);
++
++                s = ((s << 7u) | (((b2 >> 5u) | (hi4 << 3u)) & 0x7Fu)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s];
++                bacc = fma(float(w3.x), bv6, bacc);
++                bacc = fma(float(w3.y), bv7, bacc);
++
++                st[r] = s;
++                acc[0][r] = fma(bacc, d, acc[0][r]);
++#else // TRELLIS_FMT == 25
++                const uint blk  = a_row_base[r] + b * 41u;
++                const float d   = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint lo   = uint(data_a.data[blk + 1u + l]);
++                const uint hi_w = uint(data_a.data[blk + 33u + ((l & 15u) >> 1u)]);
++                const uint hi4  = (hi_w >> (((l & 1u) << 3u) + ((l >> 4u) << 2u))) & 0xFu;
++
++                uint s = st[r];
++                s = ((s << 5u) | (lo & 31u)) & 0xFFFu;
++                f16vec2 w0 = st_lut[s];
++                float bacc = fma(float(w0.y), bv1, float(w0.x) * bv0);
++
++                s = ((s << 5u) | ((lo >> 5u) & 31u)) & 0xFFFu;
++                f16vec2 w1 = st_lut[s];
++                bacc = fma(float(w1.x), bv2, bacc);
++                bacc = fma(float(w1.y), bv3, bacc);
++
++                s = ((s << 5u) | ((lo >> 10u) & 31u)) & 0xFFFu;
++                f16vec2 w2 = st_lut[s];
++                bacc = fma(float(w2.x), bv4, bacc);
++                bacc = fma(float(w2.y), bv5, bacc);
++
++                s = ((s << 5u) | (((lo >> 15u) | (hi4 << 1u)) & 31u)) & 0xFFFu;
++                f16vec2 w3 = st_lut[s];
++                bacc = fma(float(w3.x), bv6, bacc);
++                bacc = fma(float(w3.y), bv7, bacc);
++
++                st[r] = s;
++                acc[0][r] = fma(bacc, d, acc[0][r]);
++#endif
++            }
++#else // BM > 1
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++#if TRELLIS_FMT == 35
++                const uint blk = a_row_base[r] + b * 57u;
++                const float d  = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint lo  = uint(data_a.data[blk + 1u + l]);
++                const uint b2  = (uint(data_a.data[blk + 33u + (l >> 1u)]) >> ((l & 1u) << 3u)) & 0xFFu;
++                const uint hi4 = (uint(data_a.data[blk + 49u + ((l & 15u) >> 1u)]) >> (((l & 1u) << 3u) + ((l >> 4u) << 2u))) & 0xFu;
++                const uint syms[4] = uint[4](
++                    lo & 0x7Fu,
++                    (lo >> 7u) & 0x7Fu,
++                    ((lo >> 14u) | (b2 << 2u)) & 0x7Fu,
++                    ((b2 >> 5u)  | (hi4 << 3u)) & 0x7Fu
++                );
++                uint s = st[r];
++                float bacc[BM];
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) bacc[m] = 0.0;
++                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++                    s = ((s << 7u) | syms[k]) & 0xFFFu;
++                    const f16vec2 w = st_lut[s];
++                    const float wa = float(w.x);
++                    const float wb = float(w.y);
++                    const uint o_a = blk_off + k * 64u;
++                    const uint o_b = o_a + 32u;
++                    [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++                        bacc[m] = fma(wa, data_b.data[b_col_base[m] + o_a], bacc[m]);
++                        bacc[m] = fma(wb, data_b.data[b_col_base[m] + o_b], bacc[m]);
++                    }
++                }
++                st[r] = s;
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) acc[m][r] = fma(bacc[m], d, acc[m][r]);
++#else // TRELLIS_FMT == 25
++                const uint blk  = a_row_base[r] + b * 41u;
++                const float d   = unpackHalf2x16(uint(data_a.data[blk])).x;
++                const uint lo   = uint(data_a.data[blk + 1u + l]);
++                const uint hi_w = uint(data_a.data[blk + 33u + ((l & 15u) >> 1u)]);
++                const uint hi4  = (hi_w >> (((l & 1u) << 3u) + ((l >> 4u) << 2u))) & 0xFu;
++                const uint syms[4] = uint[4](
++                    lo & 31u,
++                    (lo >> 5u) & 31u,
++                    (lo >> 10u) & 31u,
++                    ((lo >> 15u) | (hi4 << 1u)) & 31u
++                );
++                uint s = st[r];
++                float bacc[BM];
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) bacc[m] = 0.0;
++                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++                    s = ((s << 5u) | syms[k]) & 0xFFFu;
++                    const f16vec2 w = st_lut[s];
++                    const float wa = float(w.x);
++                    const float wb = float(w.y);
++                    const uint o_a = blk_off + k * 64u;
++                    const uint o_b = o_a + 32u;
++                    [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++                        bacc[m] = fma(wa, data_b.data[b_col_base[m] + o_a], bacc[m]);
++                        bacc[m] = fma(wb, data_b.data[b_col_base[m] + o_b], bacc[m]);
++                    }
++                }
++                st[r] = s;
++                [[unroll]] for (uint m = 0u; m < uint(BM); ++m) acc[m][r] = fma(bacc[m], d, acc[m][r]);
++#endif
++            }
++#endif
++        }
++
++        // Reduction across the 32 lanes (l=0..31) of each rz
++#if USE_SHUFFLE
++#if IS_MOE
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            const float tot = reduce32_shuffle(acc[0][r]);
++            if (l == 0u && (row0 + r) < pc.M && valid_exp) {
++                data_d.data[d_base + row0 + r] = tot;
++            }
++        }
++#else
++        [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++            const uint cm = col0 + m;
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                const float tot = reduce32_shuffle(acc[m][r]);
++                if (l == 0u && (row0 + r) < pc.M && cm < pc.N) {
++                    data_d.data[d_batch_base + cm * pc.d_nb1 + row0 + r] = tot;
++                }
++            }
++        }
++#endif
++#else // !USE_SHUFFLE (portable shared-memory reduction for Intel Mesa ANV)
++#if IS_MOE
++        [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++            rbuf[rz][r][l] = acc[0][r];
++        }
++        barrier();
++        if (l < 16u) { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 16u]; }
++        barrier();
++        if (l < 8u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 8u]; }
++        barrier();
++        if (l < 4u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 4u]; }
++        barrier();
++        if (l < 2u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 2u]; }
++        barrier();
++        if (l == 0u && valid_exp) {
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                if ((row0 + r) < pc.M) {
++                    data_d.data[d_base + row0 + r] = rbuf[rz][r][0] + rbuf[rz][r][1];
++                }
++            }
++        }
++        barrier();
++#else
++        [[unroll]] for (uint m = 0u; m < uint(BM); ++m) {
++            const uint cm = col0 + m;
++            [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                rbuf[rz][r][l] = acc[m][r];
++            }
++            barrier();
++            if (l < 16u) { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 16u]; }
++            barrier();
++            if (l < 8u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 8u]; }
++            barrier();
++            if (l < 4u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 4u]; }
++            barrier();
++            if (l < 2u)  { [[unroll]] for (uint r = 0u; r < uint(RN); ++r) rbuf[rz][r][l] += rbuf[rz][r][l + 2u]; }
++            barrier();
++            if (l == 0u && cm < pc.N) {
++                [[unroll]] for (uint r = 0u; r < uint(RN); ++r) {
++                    if ((row0 + r) < pc.M) {
++                        data_d.data[d_batch_base + cm * pc.d_nb1 + row0 + r] = rbuf[rz][r][0] + rbuf[rz][r][1];
++                    }
++                }
++            }
++            barrier();
++        }
++#endif
++#endif
++    }
++}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht128.comp b/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht128.comp
 new file mode 100644
 index 0000000..04b09ef
@@ -3531,16 +6020,128 @@ index 0000000..04b09ef
 +    dst_b.data[dst_base + j1] = s[j1] * scale;
 +#endif
 +}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht256.comp b/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht256.comp
+new file mode 100644
+index 0000000..9c7b7f7
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/trellis_fwht256.comp
+@@ -0,0 +1,95 @@
++#version 450
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_control_flow_attributes : enable
++
++#ifndef OUT_F16
++#define OUT_F16 0
++#endif
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly  buffer SrcB { float data[]; } src_b;
++#if OUT_F16
++layout(binding = 1) writeonly buffer DstB { float16_t data[]; } dst_b;
++#else
++layout(binding = 1) writeonly buffer DstB { float data[]; } dst_b;
++#endif
++
++layout(push_constant) uniform PushConstants {
++    uint K;
++    uint ne11;
++    uint ne12;
++    uint ne13;
++    uint nb11;
++    uint nb12;
++    uint nb13;
++    uint b_offset;
++    uint padded_rows;
++} pc;
++
++shared float s[256];
++
++void main() {
++    const uint blk = gl_WorkGroupID.x;
++    const uint row = gl_WorkGroupID.y;
++    if (row >= pc.padded_rows) {
++        return;
++    }
++
++    const uint tid = gl_LocalInvocationID.x;
++    const uint j0 = tid;
++    const uint j1 = tid + 128u;
++    const uint dst_base = row * pc.K + blk * 256u;
++    const uint total_rows = pc.ne11 * pc.ne12 * pc.ne13;
++
++    if (row >= total_rows) {
++#if OUT_F16
++        dst_b.data[dst_base + j0] = float16_t(0.0);
++        dst_b.data[dst_base + j1] = float16_t(0.0);
++#else
++        dst_b.data[dst_base + j0] = 0.0;
++        dst_b.data[dst_base + j1] = 0.0;
++#endif
++        return;
++    }
++
++    const uint i13 = row / (pc.ne11 * pc.ne12);
++    const uint rem1 = row - i13 * (pc.ne11 * pc.ne12);
++    const uint i12 = rem1 / pc.ne11;
++    const uint i11 = rem1 - i12 * pc.ne11;
++
++    const uint src_base = pc.b_offset + i13 * pc.nb13 + i12 * pc.nb12 + i11 * pc.nb11 + blk * 256u;
++    float v0 = src_b.data[src_base + j0];
++    float v1 = src_b.data[src_base + j1];
++
++    const uint s0 = (((j0 + 1u) * 0x9E3779B9u) >> 31u);
++    const uint s1 = (((j1 + 1u) * 0x9E3779B9u) >> 31u);
++    v0 = (s0 != 0u) ? -v0 : v0;
++    v1 = (s1 != 0u) ? -v1 : v1;
++
++    const float scale = 0.0625; // 1.0 / sqrt(256.0)
++
++    s[j0] = v0;
++    s[j1] = v1;
++    barrier();
++
++    [[unroll]] for (uint len = 1u; len < 256u; len <<= 1u) {
++        const uint grp = tid / len;
++        const uint rem = tid - grp * len;
++        const uint idx = grp * (len << 1u) + rem;
++        const float u = s[idx];
++        const float v = s[idx + len];
++        s[idx]       = u + v;
++        s[idx + len] = u - v;
++        barrier();
++    }
++
++#if OUT_F16
++    dst_b.data[dst_base + j0] = float16_t(s[j0] * scale);
++    dst_b.data[dst_base + j1] = float16_t(s[j1] * scale);
++#else
++    dst_b.data[dst_base + j0] = s[j0] * scale;
++    dst_b.data[dst_base + j1] = s[j1] * scale;
++#endif
++}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index dba9d8c..0be03c4 100644
+index dba9d8c..8d48573 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-@@ -1112,6 +1112,17 @@ void process_shaders() {
+@@ -1112,6 +1112,28 @@ void process_shaders() {
      string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
      string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
      string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
 +    string_to_spv("trellis_fwht128",     "trellis_fwht128.comp", {{"OUT_F16", "0"}});
 +    string_to_spv("trellis_fwht128_f16", "trellis_fwht128.comp", {{"OUT_F16", "1"}});
++    string_to_spv("trellis_fwht256",     "trellis_fwht256.comp", {{"OUT_F16", "0"}});
++    string_to_spv("trellis_fwht256_f16", "trellis_fwht256.comp", {{"OUT_F16", "1"}});
++    for (std::string fmt : {"25", "35"}) {
++        string_to_spv("mul_mat_trellis256_" + fmt + "_bm1",       "mul_mat_trellis256.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "1"}});
++        string_to_spv("mul_mat_trellis256_" + fmt + "_bm8",       "mul_mat_trellis256.comp", {{"TRELLIS_FMT", fmt}, {"BM", "8"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "1"}});
++        string_to_spv("mul_mat_id_trellis256_" + fmt,             "mul_mat_trellis256.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "1"}, {"USE_SHUFFLE", "1"}});
++        string_to_spv("mul_mat_trellis256_" + fmt + "_bm1_shmem", "mul_mat_trellis256.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "0"}});
++        string_to_spv("mul_mat_trellis256_" + fmt + "_bm8_shmem", "mul_mat_trellis256.comp", {{"TRELLIS_FMT", fmt}, {"BM", "8"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "0"}});
++        string_to_spv("mul_mat_id_trellis256_" + fmt + "_shmem",  "mul_mat_trellis256.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "1"}, {"USE_SHUFFLE", "0"}});
++        string_to_spv("dequant_trellis256_" + fmt + "_f16",       "dequant_trellis256_f16.comp", {{"TRELLIS_FMT", fmt}});
++    }
 +    for (std::string fmt : {"35", "2", "3"}) {
 +        string_to_spv("mul_mat_trellis" + fmt + "_bm1",       "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "1"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "1"}});
 +        string_to_spv("mul_mat_trellis" + fmt + "_bm8",       "mul_mat_trellis.comp", {{"TRELLIS_FMT", fmt}, {"BM", "8"}, {"IS_MOE", "0"}, {"USE_SHUFFLE", "1"}});
@@ -3554,10 +6155,10 @@ index dba9d8c..0be03c4 100644
      string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
      string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index f8cf75b..fb2512a 100644
+index f8cf75b..d8cde70 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -780,6 +780,38 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+@@ -780,6 +780,62 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
          .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
          .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
      },
@@ -3593,20 +6194,47 @@ index f8cf75b..fb2512a 100644
 +        .to_float                 = (ggml_to_float_t) dequantize_row_trellis35,
 +        .from_float_ref           = NULL,
 +    },
++    [GGML_TYPE_Q16_H256] = {
++        .type_name                = "q16_h256",
++        .blck_size                = QK_TRELLIS256,
++        .type_size                = sizeof(block_q16_h256),
++        .is_quantized             = true,
++        .to_float                 = (ggml_to_float_t) dequantize_row_q16_h256,
++        .from_float_ref           = (ggml_from_float_t) quantize_row_q16_h256_ref,
++    },
++    [GGML_TYPE_TRELLIS25] = {
++        .type_name                = "trellis25",
++        .blck_size                = QK_TRELLIS256,
++        .type_size                = sizeof(block_trellis25),
++        .is_quantized             = true,
++        .to_float                 = (ggml_to_float_t) dequantize_row_trellis25,
++        .from_float_ref           = NULL,
++    },
++    [GGML_TYPE_TRELLIS35_256] = {
++        .type_name                = "trellis35_256",
++        .blck_size                = QK_TRELLIS256,
++        .type_size                = sizeof(block_trellis35_256),
++        .is_quantized             = true,
++        .to_float                 = (ggml_to_float_t) dequantize_row_trellis35_256,
++        .from_float_ref           = NULL,
++    },
      [GGML_TYPE_Q2_K] = {
          .type_name                = "q2_K",
          .blck_size                = QK_K,
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 485483b..0ebcb60 100644
+index 485483b..e5006a2 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -785,6 +785,9 @@ llama_model_loader::llama_model_loader(
+@@ -785,6 +785,12 @@ llama_model_loader::llama_model_loader(
              case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
              case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
              case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
 +            case GGML_TYPE_TRELLIS3:
 +            case GGML_TYPE_TRELLIS2:
-+            case GGML_TYPE_TRELLIS35: ftype = LLAMA_FTYPE_MOSTLY_IQ3_XXS; break;
++            case GGML_TYPE_TRELLIS35:
++            case GGML_TYPE_TRELLIS25:
++            case GGML_TYPE_TRELLIS35_256:
++            case GGML_TYPE_Q16_H256: ftype = LLAMA_FTYPE_MOSTLY_IQ3_XXS; break;
              default:
                  {
                      LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

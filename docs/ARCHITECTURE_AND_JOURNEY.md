@@ -255,3 +255,33 @@ Run `./tests/run_tests.sh /path/to/llama-trellis` after building `llama-trellis`
 4. **ARM NEON / Apple Silicon ports:**
    - AVX-512 BW+VL+VNNI is now implemented (`+25.8%` `pp128` on `TRELLIS35` and `+28.4%` `pp128` / `+5.2%` `tg128` on `TRELLIS2` on Zen 4 DDR5).
    - ARM NEON (`vtbl` + `sdot`/`udot`) would bring `TRELLIS35` to Raspberry Pi / SBCs / ARM servers.
+
+---
+
+## 10. Trellis v2: `QK = 256` (32-Lane), `1.18×` Loading, `TRELLIS25`, and `UD-TRELLIS` Mixed Precision
+
+To push Trellis beyond v1 (`QK=128`) on both AVX-512 / Vulkan hardware and MoE memory footprints, we ran a systematic 3-prong ablation study before writing any runtime C++/GLSL code.
+
+### 10.1 What Ablations Disproved (Skipped!)
+1. **2-sided `FWHT_256`:** `+0.000 dB` over 1-sided right Hadamard on real LLM weight matrices (no benefit for 2× transform cost).
+2. **2-table / 3-term finer Gaussian codebooks:** `+0.000 dB` (the 2-term sum of 16-entry `GAUSS_Q16` already matches a 2D Gaussian tightly).
+3. **`L = 14` state bits (16,384 states):** Only `+0.16 dB` for 4× Viterbi cost and breaking the exact `16,384 B` Vulkan LDS pin.
+4. **Rank-16 SVD residual:** Actually costs `+0.25–1.00 bpw` on real tensors — strictly worse than spending bits directly on trellis symbols.
+5. **Applying raw `imatrix` `col_w` in the Hadamard-rotated domain:** A critical mathematical trap we caught and verified — because `FWHT_256` mixes all 256 columns orthogonally, raw original-domain `col_w` spikes (up to `483×`) weight random rotated coordinates and blow up RMSE from `11% → 35%`. In rotated space all coordinates inside a block have equal analytical weight; `imatrix` should be used for **tensor-level `UD-TRELLIS` mixed-precision allocation** (or full Hessian-GPTQ in rotated space).
+
+### 10.2 What Ablations Proved (Shipped in v2, commit `1c6045e`)
+1. **`1.18×` Optimal Encoder Loading (`d_init = 1.18 * rms / std_cb`):** Free **`+0.32 to +0.36 dB`** SNR across every trellis format with zero decode changes (`TRELLIS35-128` drops `11.25% → 10.84%` RMSE, beating `Q4_0`'s `11.03%`; `TRELLIS35-256` drops `11.54% → 11.07%`).
+2. **3 New Backward-Compatible GGML Types (`QK = 256`, 32 independent lanes):**
+   - `GGML_TYPE_Q16_H256` (ID `48`, `320 B/256w`): Block-256 sign+FWHT (`scale = 1/16 = 0.0625`), `int8 qs[256] ∈ [-84, 84]`, `float d`, `int32_t sum_q96`, 56 B zero padding.
+   - `GGML_TYPE_TRELLIS25` (ID `49`, `82 B/256w`, **`2.5625 bpw`**): 32 lanes × 4 steps × 5b/2w (128-bucket Viterbi collapse), `~21%` RMSE (`+3.1 dB` cleaner than `TRELLIS2`).
+   - `GGML_TYPE_TRELLIS35_256` (ID `50`, `114 B/256w`, **`3.5625 bpw`**): 32 lanes × 4 steps × 7b/2w (32-bucket Viterbi collapse), `~10.95–11.04%` RMSE.
+3. **Why 32 Lanes Fit Hardware Naturally:**
+   - **AVX-512 BW+VL+VNNI (`loowr-nix` Zen 4):** All 32 lanes fit inside **one single 512-bit ZMM register** (`32 × int16`), eliminating cross-row `inserti64x4` packing (`+17–19%` L2 compute ceiling → `LFM3-1.7B` `TRELLIS35-256` jumps `+7.1%` over `TRELLIS35-128` to **`50.77 tok/s`** `tg128` and **`403.64`** `pp128`; `TRELLIS25` hits **`54.67`** `tg128` / **`512.12`** `pp128`!).
+   - **AVX2 (`dpx` i7-9700KF):** Holding both 16-lane halves simultaneously initially spilled 22 YMM registers to the stack (`28.35 tok/s`). Rewriting the AVX2 GEMV loops (`trellis256_x86.inc`) to share one `acc` + one `sum`, defer `hi` loads to step 3, reload `b2` at steps 2–3, and prevent GCC `vpaddd` reassociation cut disassembly from **22 stack vmovs → 0 stack vmovs (zero stack frame)**, lifting `LFM3-1.7B` to **`34.37 tok/s`** (`TRELLIS35-256`) and **`39.76 tok/s`** (`TRELLIS25`).
+   - **Vulkan (`mul_mat_trellis256.comp`):** 1D 256-thread workgroup = 32 lanes × 8 row-groups with **zero K-splitting**, exact `16,384 B` LDS for AMD/NVIDIA (`USE_SHUFFLE=1`) + `_shmem` for Intel ANV. On AMD Radeon 780M, `LFM3-1.7B` `TRELLIS35-256` jumps `+4.8%` over `TRELLIS35-128` to **`70.67 tok/s`** (`+6.7%` vs `Q4_0`, `+11.1%` vs `Q4_K_M`) and `TRELLIS25` hits **`80.99 tok/s`** (`+22.3%` vs `Q4_0`).
+4. **`Qwen4-35B-A3B-UD-TRELLIS` (`13.12 GiB` Shard 1 / `23.84 GiB` Total):**
+   - `imatrix` sensitivity analysis (16 chunks × 512 tok, 88.5% expert coverage) showed `ffn_down_exps` (`120×` top-1%/med) and `ffn_down_shexp` (`162×`) are 10× more outlier-sensitive than `ffn_gate_exps`/`ffn_up_exps` (`12.1×`, `22.01B` params = 66.7% of MoE). Moreover, on short `K=512` (`ffn_down_exps`), `QK=128` (`11.45%` RMSE) beats `QK=256` (`12.79%`).
+   - Encoding `ffn_gate_exps` + `ffn_up_exps` in `TRELLIS25`, `ffn_down_exps` + `ffn_down_shexp` + `hc_*_up` in `TRELLIS35-128`, and major `K >= 1024` 2D dense layers in `TRELLIS35-256` took **9.2 minutes** on an RTX 2080 SUPER (`1,001.7 MiB` peak host RSS):
+     - **Size:** **`13.12 GiB`** Shard 1 / **`23.84 GiB`** total (`-2.74 GiB` vs `TRELLIS35`, **`-8.92 GiB` / `-40.5%` vs `UD-Q4_K_M`**).
+     - **WikiText-2 PPL (4,096 tok):** **`7.55 ± 0.45`** (within `0.14` of `UD-Q4_K_M`'s `7.41 ± 0.44`, beating `TRELLIS3`'s `7.67 ± 0.45`).
+     - **Speed:** **`23.70 tok/s` `tg64` / `113.28 tok/s` `pp128`** on AMD Radeon 780M (`+2.5%` / `+10.8%` over `TRELLIS35`); **`15.47` / `48.21`** on Ryzen 7 8845HS AVX-512 (`+6.6%` / `+24.6%`); **`11.41` / `76.32`** on `dpx` i7-9700KF DDR4 AVX2 (`+24.3%` tg / `+17.2%` pp over `UD-Q4_K_M`).

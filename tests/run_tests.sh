@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Compile and run all 5 Trellis C unit tests against a built llama-trellis checkout.
+# Compile and run all 7 Trellis C unit tests against a built llama-trellis checkout.
 # Usage: ./tests/run_tests.sh /path/to/llama-trellis
 
 LLAMA_DIR="${1:-../llama-trellis}"
@@ -15,7 +15,7 @@ if [[ ! -d "${BUILD_DIR}/bin" ]]; then
   exit 1
 fi
 
-TESTS=(test_t3_v3 test_t3_moe test_t2 test_t35 test_t35_moe test_avx512_gemv)
+TESTS=(test_t3_v3 test_t3_moe test_t2 test_t35 test_t35_moe test_avx512_gemv test_t256)
 
 for t in "${TESTS[@]}"; do
   echo "=== Building & running ${t} ==="
@@ -23,6 +23,7 @@ for t in "${TESTS[@]}"; do
     -I "${LLAMA_DIR}/ggml/include" \
     -I "${LLAMA_DIR}/ggml/src" \
     -I "${LLAMA_DIR}/ggml/src/ggml-cpu" \
+    -I "${LLAMA_DIR}/ggml/src/ggml-cpu/arch/x86" \
     "${SCRIPT_DIR}/${t}.c" \
     -L "${BUILD_DIR}/bin" -lggml -lggml-cpu -lggml-base -lm \
     -Wl,-rpath,"${BUILD_DIR}/bin" \
