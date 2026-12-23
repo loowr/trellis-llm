@@ -18,9 +18,9 @@ All formats use a 12-bit trellis state (`4,096` states) with a 16-entry Gaussian
 
 | Format | GGML ID | Block (`QK`) | Bits/Weight | Status & Intended Use |
 |---|---:|---:|---:|---|
-| `TRELLIS35` | `47` | 128 (16 lanes) | 3.625 | **Recommended.** Usable daily driver (~`Q4_0` quality on `LFM3-1.7B`; matches/beats `UD-Q4_K_M` PPL with zero loops on `Qwen4-35B-A3B`). |
-| `TRELLIS35_256` | `50` | 256 (32 lanes) | 3.5625 | **Usable (2nd tier data-free).** Faster than `TRELLIS35` on AVX-512 and Radeon 780M; slightly softer nuance than Hessian-GPTQ `TRELLIS35` on 1.7B. |
-| `TRELLIS25` | `49` | 256 (32 lanes) | 2.5625 | **Experimental.** Unusable on all layers of a 1.7B dense model. Tested on MoE `gate`/`up` experts (`UD-TRELLIS`), where it cuts size further but introduces greedy repetition loops. |
+| `TRELLIS35` | `47` | 128 (16 lanes) | 3.625 | **Recommended (best quality).** Usable daily driver: beats `Q4_0` on `LFM3-1.7B` (`18.34` vs `19.81` 48-chunk PPL with 65K GPTQ + `1.18×` loading) and matches/beats `UD-Q4_K_M` PPL with zero loops on `Qwen4-35B-A3B`. |
+| `TRELLIS35_256` | `50` | 256 (32 lanes) | 3.5625 | **Recommended (fastest usable on AVX-512 / Radeon 780M).** With 65K GPTQ + `1.18×` loading (`18.64` 48-chunk PPL), beats `Q4_0` (`19.81`) and v1 `TRELLIS35` (`18.81`). Pre-Hadamard AWQ (`11s`, zero Hessians) also beats `Q4_0` (`19.53`). |
+| `TRELLIS25` | `49` | 256 (32 lanes) | 2.5625 | **Experimental.** Unusable on all layers of a 1.7B dense model. Tested on MoE `gate`/`up` experts (`UD-TRELLIS`), where it cuts size further (`-2.74 GiB`) at slightly higher PPL (`7.55–7.59`). |
 | `TRELLIS3` | `44` | 128 (16 lanes) | 3.125 | **Legacy v1** 1D trellis; superseded by `TRELLIS35`. |
 | `TRELLIS2` | `46` | 128 (16 lanes) | 2.125 | **Benchmark artifact only.** Unusable for real chat or coding on 1.7B (severe hallucinations and loops). |
 
@@ -30,69 +30,73 @@ All formats use a 12-bit trellis state (`4,096` states) with a 16-entry Gaussian
 
 Every table below uses the same column layout so speed is always shown alongside file size, apples-to-apples WikiText-2 perplexity, and qualitative behavior.
 
-- **`LFM3-1.7B` WikiText-2 PPL:** All 7 models measured on the identical file (`wikitext2_test.txt`, `--chunks 12`, 6,144 tokens, `-fa 1`). Lower is better.
-- **`Qwen4-35B-A3B` WikiText-2 PPL:** All 5 models measured on the identical file (`wikitext2_test.txt`, `--chunks 8`, 4,096 tokens, `-fa 1`). Lower is better.
-- **Throughput:** Measured with `llama-bench -fa 1 -p 128 -n 128 -r 3` (except `loowr-nix` Qwen4 which used `-n 64 -r 2`).
+- **`LFM3-1.7B` WikiText-2 PPL:** All models measured on the identical file (`wikitext2_test.txt`, `--chunks 48`, 24,576 tokens, `-fa 1`). Lower is better.
+- **`Qwen4-35B-A3B` WikiText-2 PPL:** All models measured on the identical file (`wikitext2_test.txt`, `--chunks 8`, 4,096 tokens, `-fa 1`). Lower is better.
+- **Throughput:** Measured with `llama-bench -fa 1 -p 128 -n 128 -r 3` (except `loowr-nix` Qwen4 which used `-n 64 -r 2`). Models sharing a block format (`TRELLIS35` vs `TRELLIS35-128-GPTQ118`, or `TRELLIS35-256` vs `TRELLIS35-256-AWQ`/`GPTQ118`) have identical runtime speed.
 
 ### 1. `LFM3-1.7B` — Desktop DDR4 CPU (Intel i7-9700KF, 8t AVX2, 37.5 GB/s)
 
-| Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+| Model | Size | WikiText-2 PPL (24k tok) | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
 |---|---:|---:|---|---:|---:|
-| `F16` | 3.22 GiB | 17.76 ± 0.98 | Reference | 211.55 | 10.40 |
-| `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 267.83 | 30.33 |
-| `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 237.35 | 31.49 |
-| `TRELLIS35` *(65K GPTQ)* | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 259.81 | 33.71 |
-| `TRELLIS35-256` *(11s data-free)* | 830 MiB | 19.44 ± 1.10 | Usable (softer nuance) | 262.28 | 34.37 |
-| `TRELLIS25` *(11s data-free)* | 655 MiB | 46.12 ± 2.98 | Unusable (loops/fails) | 266.00 | 39.76 |
-| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 265.10 | 40.82 |
+| `F16` | 3.22 GiB | 17.18 ± 0.47 | Reference | 211.55 | 10.40 |
+| `Q4_K_M` | 1.02 GiB | 17.62 ± 0.49 | Best quality | 267.83 | 30.33 |
+| `TRELLIS35-128-GPTQ118` *(65K GPTQ + `1.18×`)* | 841 MiB | 18.34 ± 0.51 | Usable (beats `Q4_0`) | 259.81 | 33.71 |
+| `TRELLIS35-256-GPTQ118` *(65K GPTQ + `1.18×`)* | 830 MiB | 18.64 ± 0.52 | Usable (beats `Q4_0`) | 262.28 | 34.37 |
+| `TRELLIS35` *(v1 65K GPTQ, `1.0×`)* | 841 MiB | 18.81 ± 0.53 | Usable (beats `Q4_0`) | 259.81 | 33.71 |
+| `TRELLIS35-256-AWQ` *(11s AWQ + `1.18×`)* | 830 MiB | 19.53 ± 0.55 | Usable (11s, zero Hessians) | 262.28 | 34.37 |
+| `Q4_0` | 993 MiB | 19.81 ± 0.56 | Usable | 237.35 | 31.49 |
+| `TRELLIS35-256` *(11s data-free + `1.18×`)* | 830 MiB | 20.77 ± 0.60 | Usable (softer nuance) | 262.28 | 34.37 |
+| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 38.18 ± 1.19 | Unusable (hallucinates) | 265.10 | 40.82 |
+| `TRELLIS25` *(11s data-free)* | 655 MiB | 49.70 ± 1.64 | Unusable (loops/fails) | 266.00 | 39.76 |
 
 *Notes:*
-- `Q4_K_M` (`17.53`) vs `F16` (`17.76`) is within the `±0.96` standard error on 12 chunks.
-- `TRELLIS35` matches `Q4_0` on perplexity (`18.58` vs `18.60`) while being 15% smaller and faster (`+7%` `tg128`, `+9%` `pp128`). Compared to `Q4_K_M`, it is faster at `tg128` (`+11%`) and 19% smaller, but **worse on perplexity (`18.58` vs `17.53`)** and slightly slower on `pp128`.
+- With 65K Hessian-GPTQ + `1.18×` optimal loading, both `TRELLIS35-128-GPTQ118` (`18.34`) and `TRELLIS35-256-GPTQ118` (`18.64`) beat `Q4_0` (`19.81`) by `1.17–1.47` PPL while being 15–16% smaller and faster (`+7–9%` `tg128`, `+9–10%` `pp128`). Even 11-second zero-Hessian pre-Hadamard AWQ (`19.53`) beats `Q4_0`.
+- Compared to `Q4_K_M` (`17.62`), `TRELLIS35` is faster at `tg128` (`+11–13%`) and 19% smaller, but **still trails `Q4_K_M` on perplexity (`+0.72` to `+1.02` PPL)** and is slightly slower on `pp128`.
 - `TRELLIS25` and `TRELLIS2` are included only to show the speed-vs-quality cliff; neither is usable for real work.
 
 ### 2. `LFM3-1.7B` — Mini-PC DDR5 CPU (AMD Ryzen 7 8845HS, 8t AVX-512 VNNI, 51.9 GB/s)
 
-| Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+| Model | Size | WikiText-2 PPL (24k tok) | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
 |---|---:|---:|---|---:|---:|
-| `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 333.29 | 43.49 |
-| `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 348.35 | 43.53 |
-| `TRELLIS35` *(65K GPTQ)* | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 397.22 | 47.39 |
-| `TRELLIS35-256` *(11s data-free)* | 830 MiB | 19.44 ± 1.10 | Usable (softer nuance) | 403.64 | 50.77 |
-| `TRELLIS25` *(11s data-free)* | 655 MiB | 46.12 ± 2.98 | Unusable (loops/fails) | 512.12 | 54.67 |
-| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 335.33 | 54.48 |
+| `Q4_K_M` | 1.02 GiB | 17.62 ± 0.49 | Best quality | 333.29 | 43.49 |
+| `TRELLIS35-128-GPTQ118` *(65K GPTQ + `1.18×`)* | 841 MiB | 18.34 ± 0.51 | Usable (beats `Q4_0`) | 397.22 | 47.39 |
+| `TRELLIS35-256-GPTQ118` *(65K GPTQ + `1.18×`)* | 830 MiB | 18.64 ± 0.52 | Usable (beats `Q4_0`) | 403.64 | 50.77 |
+| `TRELLIS35-256-AWQ` *(11s AWQ + `1.18×`)* | 830 MiB | 19.53 ± 0.55 | Usable (11s, zero Hessians) | 403.64 | 50.77 |
+| `Q4_0` | 993 MiB | 19.81 ± 0.56 | Usable | 348.35 | 43.53 |
+| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 38.18 ± 1.19 | Unusable (hallucinates) | 335.33 | 54.48 |
+| `TRELLIS25` *(11s data-free)* | 655 MiB | 49.70 ± 1.64 | Unusable (loops/fails) | 512.12 | 54.67 |
 
-*Notes:* On AVX-512, 32-lane `QK=256` fits in a single ZMM register (`+7.1%` `tg128` over `TRELLIS35-128`, `+16.6%` over `Q4_0`), though the data-free `TRELLIS35-256` build trades `+0.86` PPL vs Hessian-GPTQ `TRELLIS35` (`+1.91` vs `Q4_K_M`).
+*Notes:* On AVX-512, 32-lane `QK=256` fits in a single ZMM register (`+7.1%` `tg128` over `QK=128`, `+16.6%` over `Q4_0`/`Q4_K_M`), while `TRELLIS35-256-GPTQ118` (`18.64` PPL) beats `Q4_0` (`19.81`) and trails `Q4_K_M` (`17.62`) by `1.02` PPL.
 
 ### 3. `LFM3-1.7B` — Vulkan GPUs (`-DGGML_VULKAN=ON -ngl 99 -fa 1`)
 
 #### AMD Radeon 780M iGPU (RDNA 3, DDR5 UMA)
 
-| Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+| Model | Size | WikiText-2 PPL (24k tok) | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
 |---|---:|---:|---|---:|---:|
-| `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 1,104.7 | 63.62 |
-| `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 1,317.3 | 66.22 |
-| `TRELLIS35` *(65K GPTQ)* | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 751.9 | 67.44 |
-| `TRELLIS35-256` *(11s data-free)* | 830 MiB | 19.44 ± 1.10 | Usable (softer nuance) | 754.9 | 70.67 |
-| `TRELLIS25` *(11s data-free)* | 655 MiB | 46.12 ± 2.98 | Unusable (loops/fails) | 766.9 | 80.99 |
-| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 757.3 | 81.29 |
+| `Q4_K_M` | 1.02 GiB | 17.62 ± 0.49 | Best quality | 1,104.7 | 63.62 |
+| `TRELLIS35-128-GPTQ118` *(65K GPTQ + `1.18×`)* | 841 MiB | 18.34 ± 0.51 | Usable (beats `Q4_0`) | 751.9 | 67.44 |
+| `TRELLIS35-256-GPTQ118` *(65K GPTQ + `1.18×`)* | 830 MiB | 18.64 ± 0.52 | Usable (beats `Q4_0`) | 754.9 | 70.67 |
+| `Q4_0` | 993 MiB | 19.81 ± 0.56 | Usable | 1,317.3 | 66.22 |
+| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 38.18 ± 1.19 | Unusable (hallucinates) | 757.3 | 81.29 |
+| `TRELLIS25` *(11s data-free)* | 655 MiB | 49.70 ± 1.64 | Unusable (loops/fails) | 766.9 | 80.99 |
 
-*Note:* On Radeon 780M, `TRELLIS35-256` beats `Q4_0` (`+6.7%`) and `Q4_K_M` (`+11.1%`) on decode (`tg128`), but **prompt processing (`pp128`) is 32–43% slower than `Q4_K_M`/`Q4_0`** because prefill is compute-bound on the iGPU.
+*Note:* On Radeon 780M, `TRELLIS35-256-GPTQ118` beats `Q4_0` (`+6.7%`) and `Q4_K_M` (`+11.1%`) on decode (`tg128`), but **prompt processing (`pp128`) is 32–43% slower than `Q4_K_M`/`Q4_0`** because prefill is compute-bound on the iGPU.
 
 #### Intel Iris Xe (i5-1135G7, 15W DDR4 UMA) & NVIDIA RTX 2080 SUPER (496 GB/s GDDR6)
 
 Where Trellis **does not** beat Q4:
 
-| Device / Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+| Device / Model | Size | WikiText-2 PPL (24k tok) | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
 |---|---:|---:|---|---:|---:|
-| Iris Xe — `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 283.0 | 15.78 |
-| Iris Xe — `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 491.0 | 18.46 |
-| Iris Xe — `TRELLIS35` | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 107.0 | 15.37 |
-| Iris Xe — `TRELLIS2` | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 107.2 | 17.80 |
-| RTX 2080 SUPER — `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 6,274 | 222.1 |
-| RTX 2080 SUPER — `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 5,744 | 219.1 |
-| RTX 2080 SUPER — `TRELLIS35` | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 3,334 | 146.9 |
-| RTX 2080 SUPER — `TRELLIS2` | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 3,838 | 158.8 |
+| Iris Xe — `Q4_K_M` | 1.02 GiB | 17.62 ± 0.49 | Best quality | 283.0 | 15.78 |
+| Iris Xe — `Q4_0` | 993 MiB | 19.81 ± 0.56 | Usable | 491.0 | 18.46 |
+| Iris Xe — `TRELLIS35` (`QK=128`) | 841 MiB | 18.34–18.81 | Usable (beats `Q4_0`) | 107.0 | 15.37 |
+| Iris Xe — `TRELLIS2` | 579 MiB | 38.18 ± 1.19 | Unusable (hallucinates) | 107.2 | 17.80 |
+| RTX 2080 SUPER — `Q4_K_M` | 1.02 GiB | 17.62 ± 0.49 | Best quality | 6,274 | 222.1 |
+| RTX 2080 SUPER — `Q4_0` | 993 MiB | 19.81 ± 0.56 | Usable | 5,744 | 219.1 |
+| RTX 2080 SUPER — `TRELLIS35` (`QK=128`) | 841 MiB | 18.34–18.81 | Usable (beats `Q4_0`) | 3,334 | 146.9 |
+| RTX 2080 SUPER — `TRELLIS2` | 579 MiB | 38.18 ± 1.19 | Unusable (hallucinates) | 3,838 | 158.8 |
 
 *Notes:* On the 15W Iris Xe laptop, `TRELLIS35` beats the 4-core CPU (`15.37` vs `13.75 tok/s`), but still trails `Q4_0` (`18.46`) and takes a large `pp128` hit (`107` vs `491`) under the 15W package limit. On the 496 GB/s GDDR6 RTX 2080 SUPER, standard Q4 is not bandwidth-starved, so Trellis's extra decode math is a pure slowdown.
 
@@ -131,12 +135,12 @@ Where Trellis **does not** beat Q4:
 
 Perplexity hides failure modes. All `LFM3-1.7B` models were tested on 8 greedy prompts (`--temp 0`, `repeat_penalty = 1.0`: factual QA, arithmetic, syllogism logic, Python `is_prime`, science, formatted list, story continuation, technical explanation) and all `Qwen4-35B-A3B` models on 6 greedy prompts (factual QA, multi-step train math, logic trap, Python `merge_intervals`, technical explanation, primes list):
 
-- **`LFM3-1.7B-TRELLIS35` (`841 MiB`, 65K GPTQ):** Matches `Q4_0` in practice — zero wrong answers on P1–P6, only minor continuation bleed (e.g., appending an extra function after solving `is_prime`). Story continuation (P7) looped on every model including `F16` at `--temp 0`.
-- **`LFM3-1.7B-TRELLIS35-256` (`830 MiB`, 11s data-free):** Clean syntax and passes P2–P6 + P8, but noticeably softer on factual detail without calibration data (e.g., explains Canberra as *"moved from Melbourne due to its rapid growth"* instead of the Sydney/Melbourne compromise).
-- **`LFM3-1.7B-TRELLIS25` (`655 MiB`, 11s data-free) — UNUSABLE:** Fails coding (`return all(0, 1, 2, 3, ..., 28,`), fails European capitals (`"The capital of the United States" (i.e., "Washington")`), and loops (`"The sky is blue because of the presence of the sky's blue color."`, `"(1) (2) (3) ... (32)"`).
-- **`LFM3-1.7B-TRELLIS2` (`579 MiB`, 65K GPTQ) — UNUSABLE:** Severe hallucinations (`"Sydney is a city in New South America"`, `"The sky is blue because it contains a lot of water"`) and degenerate loops (`"# # # # # # ..."`).
-- **`Qwen4-35B-A3B-TRELLIS35` (`15.86 GiB` Shard 1):** Zero repetition loops across all 6 prompts; correct on factual QA, logic, primes, and step-by-step math setup (drifted into follow-up questions after one correct sentence on P5).
-- **`Qwen4-35B-A3B-UD-TRELLIS` (`13.12 GiB` Shard 1) — EXPERIMENTAL:** First-pass factual and logic answers were right, but under raw greedy decoding (`repeat_penalty = 1.0`) it entered exact verbatim repetition loops on P1 (repeating the Canberra Q&A 3×) and P3 (printing `Score: 1.000000` and repeating the prompt), whereas neither `UD-Q4_K_M` nor `TRELLIS35` looped.
+- **`LFM3-1.7B-TRELLIS35-128-GPTQ118` (`841 MiB`, `18.34` 48c PPL) & `TRELLIS35-256-GPTQ118` (`830 MiB`, `18.64` 48c PPL):** Clean 7/7 passes on P1–P6 + P8 (factual QA, arithmetic, syllogism logic, working `is_prime` Python, Rayleigh scattering, 5 European capitals, RAM bandwidth vs CPU clock). Story continuation (P7) looped on every model including `F16` at `--temp 0`.
+- **`LFM3-1.7B-TRELLIS35-256-AWQ` (`830 MiB`, 11s pre-Hadamard AWQ, `19.53` 48c PPL):** Fixed the broken P1 Canberra rationale from data-free `TRELLIS35-256` and passed P2–P6 + P8 cleanly with zero Hessians (`-1.24` PPL vs data-free `20.77`, beating `Q4_0` `19.81`), though full 65K Hessian-GPTQ still beats it by `0.89–1.19` PPL.
+- **`LFM3-1.7B-TRELLIS25` (`655 MiB`, `49.70` 48c PPL) — UNUSABLE:** Fails coding (`return all(0, 1, 2, 3, ..., 28,`), fails European capitals (`"The capital of the United States" (i.e., "Washington")`), and loops (`"The sky is blue because of the presence of the sky's blue color."`, `"(1) (2) (3) ... (32)"`). Pre-Hadamard folding dropped its 48c PPL to `39.08`, which is still too degraded for daily use on 1.7B.
+- **`LFM3-1.7B-TRELLIS2` (`579 MiB`, `38.18` 48c PPL) — UNUSABLE:** Severe hallucinations (`"Sydney is a city in New South America"`, `"The sky is blue because it contains a lot of water"`) and degenerate loops (`"# # # # # # ..."`).
+- **`Qwen4-35B-A3B-TRELLIS35` (`15.86 GiB` Shard 1, `7.22` PPL):** Zero repetition loops across all 6 prompts; correct on factual QA, logic, primes, and step-by-step math setup (drifted into follow-up questions after one correct sentence on P5).
+- **`Qwen4-35B-A3B-UD-TRELLIS` (`13.12 GiB` Shard 1, `7.55–7.59` PPL) — EXPERIMENTAL:** Unfolded `UD-TRELLIS` (`7.56` PPL) entered exact verbatim repetition loops on P1 and P3 under raw greedy decoding (`repeat_penalty = 1.0`). Applying zero-runtime-cost pre-Hadamard AWQ folding (`UD-TRELLIS-AWQ`) eliminated both loops and produced a complete, bug-free `merge_intervals` on P4, but left WikiText-2 PPL flat (`7.59` vs `7.56`) and retained an MCQ-formatting quirk on P5. `TRELLIS35` remains the better all-round `Qwen4` quant.
 
 ---
 
@@ -188,7 +192,7 @@ cmake --build build --target llama-bench llama-completion llama-perplexity -j $(
 ### 2. Download Models (or Encode Your Own)
 
 Pre-encoded GGUFs on Hugging Face (require the patched binaries above):
-- **[`loowr/LFM3-1.7B-TRELLIS-GGUF`](https://huggingface.co/loowr/LFM3-1.7B-TRELLIS-GGUF)** — `LFM3-1.7B-TRELLIS35.gguf` (`841 MiB`, recommended). *(The `TRELLIS2` file in this repo is a speed-benchmark artifact only — unusable for chat.)*
+- **[`loowr/LFM3-1.7B-TRELLIS-GGUF`](https://huggingface.co/loowr/LFM3-1.7B-TRELLIS-GGUF)** — recommended: `LFM3-1.7B-TRELLIS35-128-GPTQ118.gguf` (`841 MiB`, `18.34` 48c PPL, best quality) and `LFM3-1.7B-TRELLIS35-256-GPTQ118.gguf` (`830 MiB`, `18.64` 48c PPL, fastest usable on AVX-512 & Radeon 780M). *(The `TRELLIS2` file in this repo is a speed-benchmark artifact only — unusable for chat.)*
 - **[`loowr/Qwen4-35B-A3B-TRELLIS35-GGUF`](https://huggingface.co/loowr/Qwen4-35B-A3B-TRELLIS35-GGUF)** — complete 2-shard `TRELLIS35` MoE + dense quantization (`26.58 GiB` total).
 
 Encoding your own model requires a CUDA GPU (`pip install -r requirements.txt`):

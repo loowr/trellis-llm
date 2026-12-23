@@ -285,3 +285,12 @@ To push Trellis beyond v1 (`QK=128`) on both AVX-512 / Vulkan hardware and MoE m
      - **Size:** **`13.12 GiB`** Shard 1 / **`23.84 GiB`** total (`-2.74 GiB` vs `TRELLIS35`, **`-8.92 GiB` / `-40.5%` vs `UD-Q4_K_M`**).
      - **WikiText-2 PPL (4,096 tok):** **`7.55 ± 0.45`** (within `0.14` of `UD-Q4_K_M`'s `7.41 ± 0.44`, beating `TRELLIS3`'s `7.67 ± 0.45`).
      - **Speed:** **`23.70 tok/s` `tg64` / `113.28 tok/s` `pp128`** on AMD Radeon 780M (`+2.5%` / `+10.8%` over `TRELLIS35`); **`15.47` / `48.21`** on Ryzen 7 8845HS AVX-512 (`+6.6%` / `+24.6%`); **`11.41` / `76.32`** on `dpx` i7-9700KF DDR4 AVX2 (`+24.3%` tg / `+17.2%` pp over `UD-Q4_K_M`).
+
+### 10.3 Pre-Hadamard Diagonal AWQ Folding vs. Full 65K Hessian-GPTQ + `1.18×` Loading
+To test whether diagonal `imatrix` importance can help *before* Hadamard rotation (zero extra runtime instructions by folding $1/s$ into preceding RMSNorms and SwiGLU `ffn_up` rows), we compared 11-second pre-Hadamard AWQ (`s_j = in_sum2_j^{0.35}`) against full 65K Hessian-GPTQ + `1.18×` loading on `LFM3-1.7B` (24,576-token / 48-chunk WikiText-2 PPL):
+- `F16`: `17.18 ± 0.47` | `Q4_K_M`: `17.62 ± 0.49` | `Q4_0`: `19.81 ± 0.56`
+- `TRELLIS35-256` (data-free `1.18×`): `20.77 ± 0.60` → **`TRELLIS35-256-AWQ` (`11s`):** **`19.53 ± 0.55`** (`-1.24` PPL, beats `Q4_0` with zero Hessians!)
+- `TRELLIS25` (data-free `1.18×`): `49.70 ± 1.64` → **`TRELLIS25` (`cauchy 0.35`):** **`39.08 ± 1.24`** (`-10.63` PPL, still too degraded for 1.7B daily use)
+- **`TRELLIS35-256-GPTQ118` (65K GPTQ + `1.18×`):** **`18.64 ± 0.52`** (`-0.89` vs AWQ, `-1.17` vs `Q4_0`, beats v1 `TRELLIS35-128` `18.81`)
+- **`TRELLIS35-128-GPTQ118` (65K GPTQ + `1.18×`):** **`18.34 ± 0.51`** (`-1.47` vs `Q4_0`, closest to `Q4_K_M` `17.62`)
+- On `Qwen4-35B-A3B-UD-TRELLIS`, exact Hyper-Connections (`build_hc_mix`) + per-expert SwiGLU folding (verified `< 4.5e-7` relative error in FP32) eliminated the P1/P3 greedy repetition loops and enabled a complete `merge_intervals` on P4, but left 8-chunk WikiText-2 PPL flat (`7.59` vs `7.56`) due to 16-chunk `imatrix` sparsity across 256 experts and shared `hc_mix` compromise scales. `TRELLIS35` (`7.22` PPL) remains the recommended `Qwen4` daily driver.
