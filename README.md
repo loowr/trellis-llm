@@ -1,253 +1,223 @@
-# `trellis-llm` — Compute-for-Bandwidth Trellis Quantization for Local CPU & iGPU LLM Inference
+# `trellis-llm`
 
-> **What this is for (and what it isn't):** Reduces the amount of weight data moved from RAM by trading idle CPU or integrated-GPU compute cycles per token. **Built specifically for single-batch (`batch = 1`) local inference on DDR4/DDR5 CPUs and UMA iGPUs** — it **can and will reduce throughput under heavy multi-request batching** (or on high-bandwidth GDDR6 dGPUs), where inference becomes compute-bound and weight reads are already amortized across requests.
+Custom Zero-LUT Trellis Coded Quantization (TCQ) formats and CPU/Vulkan kernels for `llama.cpp`, inspired by [QTIP](https://arxiv.org/abs/2406.11235) and Ungerboeck Trellis Coded Quantization.
 
-`trellis-llm` is an end-to-end **Zero-LUT Trellis Coded Quantization (TCQ)** stack built on top of `llama.cpp` (GGML) and inspired by **QTIP** (Tseng et al., NeurIPS 2024) and **Ungerboeck Trellis Coded Quantization** (1982). It introduces five custom GGUF weight formats — **v1 (`QK=128`, 16-lane):** **`TRELLIS35`** (`3.625 bpw`), **`TRELLIS3`** (`3.125 bpw`), **`TRELLIS2`** (`2.125 bpw`), and **v2 (`QK=256`, 32-lane):** **`TRELLIS35_256`** (`3.5625 bpw`, recommended for `K >= 1024`) and **`TRELLIS25`** (`2.5625 bpw`, for `UD-TRELLIS` mixed-precision MoE `gate`/`up` experts) — together with:
-- Paired Block-128 (`Q16_H128`) and Block-256 (`Q16_H256`) Hadamard activation formats, zero-spill AVX2 (`0` stack spills) and **AVX-512 BW+VL+VNNI** (32-lane single-ZMM `vpdpwssd` GEMV + `4×6` `vpdpbusd` SGEMM, including scattered-pointer MoE `mul_mat_id`),
-- Native **`ggml-vulkan` GPU backend** (AMD Radeon iGPUs, Intel Iris Xe / Arc, NVIDIA GPUs) for both `QK=128` and `QK=256` with persistent pinned-LDS state LUTs (exact `16,384 B` LDS for AMD/NVIDIA + `_shmem` for Intel Mesa ANV), MoE `MUL_MAT_ID`, and Matrix Core (`KHR_coopmat` / `NV_coopmat2`) prefill,
-- GPU Viterbi+GPTQ encoders (including **90–129M params/sec** fused Triton CUDA `QK=256`/`QK=128` kernels with `1.18×` optimal loading and `imatrix`-guided `UD-TRELLIS` tensor allocation), and
-- A standalone CPU roofline probe (`trellis_advisor`).
+**What this is for:** Single-batch (`batch = 1`) local LLM inference on memory-bandwidth-bound DDR4/DDR5 CPUs and unified-memory iGPUs. It shrinks weight transfers from RAM and spends idle CPU/iGPU cycles reconstructing weights on the fly using a 16-byte register codebook and a fast Hadamard rotation.
 
----
+**What this is NOT for:**
+- **Not lossless.** Quality is roughly `Q4_0`-level at `~3.6 bpw` (`TRELLIS35`), worse than `Q4_K_M` on small dense models, and unusable at `2.1–2.6 bpw` on small dense models (`TRELLIS2`, `TRELLIS25`).
+- **Not for multi-request batching or fast GDDR6 discrete GPUs.** Once compute rather than RAM bandwidth becomes the bottleneck, Trellis is slower than standard `Q4_0` / `Q4_K_M`.
 
-## Why This Exists
-
-On desktop and server CPUs (such as an Intel i7-9700KF on dual-channel DDR4), **token generation (`tg`) is overwhelmingly memory-bandwidth bound**, not compute bound:
-- Running standard `Q4_0` on `LFM3-1.7B`, Linux `perf stat` shows the CPU spends **67.8% of cycles stalled on memory** at an IPC of just **0.65** (over 80% of pipeline slots sit completely idle waiting for DDR4!).
-- Our initial question was simple: *can we compress weights further so RAM transfers less data, and spend the CPU's abundant idle cycles reconstructing the weights in L1/registers faster than DDR4 could deliver them — while keeping `>= Q4` reliability?*
-- After proving via Shannon entropy that **lossless compression of `Q4_0` hits a hard floor at `4.016 bpw` (at most `1.12×` speedup even at 0 CPU cycles)**, we pivoted to **0-byte-LUT Trellis Coded Quantization**: weights are reconstructed on the fly in AVX2 registers using a 4-instruction integer hash + a 16-byte `VPSHUFB` Gaussian codebook + a fast Block-128 Hadamard rotation.
-
-For the complete engineering story — including every dead end, microarchitectural forensic finding, binary block spec, and multi-machine file map — read [docs/ARCHITECTURE_AND_JOURNEY.md](docs/ARCHITECTURE_AND_JOURNEY.md).
+For the full technical history, binary block layouts, and failed experiments, see [docs/ARCHITECTURE_AND_JOURNEY.md](docs/ARCHITECTURE_AND_JOURNEY.md).
 
 ---
 
-## Headline Verified Results
+## Formats Overview
 
-All numbers below were measured natively on an **Intel Core i7-9700KF** (8 cores / 8 threads, Coffee Lake AVX2/FMA, 64 GiB dual-channel DDR4 @ `37.53 GB/s`, `-t 8 -fa 1`).
+All formats use a 12-bit trellis state (`4,096` states) with a 16-entry Gaussian codebook kept in registers (CPU) or exact 16 KB LDS (Vulkan), paired with blockwise Hadamard rotations (`Q16_H128` or `Q16_H256`).
 
-### 1. `LFM3-1.7B` Full Quantization Ladder
-
-| Quantization | Bits/Weight | GGUF Size | `pp128` (tok/s) | `tg128` (tok/s) | `tg256` (tok/s) | WikiText-2 PPL (6,144 tok) | `CONTRIBUTING.md` PPL (3,072 tok) | `perf` Mem Stalls / IPC |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `F16` | 16.000 | 3.22 GiB | 211.55 | 10.40 | — | 23.67 ± 1.34 | 15.32 ± 1.20 | — |
-| `Q4_K_M` | ~4.85 | 1.02 GiB | 266.64 | 30.52 | — | 23.73 ± 1.35 | 15.64 ± 1.21 | — |
-| **`TRELLIS35` (2D)** ★ | **3.625** | **840.71 MiB** | **267.15** | **33.74** | **34.19** | **25.36 ± 1.45** | **17.08 ± 1.34** | **36.5% / 1.38** |
-| `Q4_0` (`REPACK=1`) | 4.500 | 993.13 MiB | 234.49 | 31.31 | 31.12 | 27.33 ± 1.58 | 17.64 ± 1.40 | 67.8% / 0.65 |
-| `Q3_K_S` | ~3.50 | 807.41 MiB | 267.49 | 33.59 *(29.3 warm)* | — | 33.13 ± 1.96 | 18.69 ± 1.45 | — |
-| **`TRELLIS3` (1D)** | **3.125** | **753.34 MiB** | **256.44** | **33.83** | **33.54** | **29.75 ± 1.76** | **20.55 ± 1.67** | **25.1% / 1.60** |
-| `Q2_K` | ~2.63 | 707.54 MiB | 248.95 | 37.77 | 40.68 | 53.85 ± 3.23 | — | 59.4% / 0.87 |
-| **`TRELLIS2` (2D)** | **2.125** | **578.59 MiB** | **280.47** | **39.07** | **40.08** | **53.21 ± 3.41** | — | **30.7% / 1.45** |
-
-**Key Takeaways:**
-- **`TRELLIS35` (`3.625 bpw`, 2D dual-weight) strictly Pareto-dominates `Q4_0` on every single metric:**
-  - **15.3% smaller** (`840.7 MiB` vs `993.1 MiB`),
-  - **+13.9% faster prompt processing** (`267.2` vs `234.5 tok/s`),
-  - **+7.8% to +9.9% faster token generation** (`33.74–34.19` vs `31.12–31.31 tok/s`),
-  - **Better perplexity on both corpora** (`25.36` vs `27.33` on WikiText-2; `17.08` vs `17.64` on `CONTRIBUTING.md`).
-- Compared to **`Q4_K_M`**: `TRELLIS35` is **19.5% smaller**, **+10.6% faster at `tg128`**, matches `pp128` (`267.15` vs `266.64`), with only a marginal quality gap (`+1.63` WikiText-2 PPL).
-- **`TRELLIS2` (`2.125 bpw`)** is the **#1 fastest quant overall** (`40.08 tok/s` `tg256`, `280.47 tok/s` `pp128`, beating `Q2_K` on speed, size, and PPL), though 2-bit quantization on a 1.7B model is too lossy for daily-driver reliability.
-
-### 2. `Qwen4-35B-A3B` (56.38B Total / 35.90B Shard 1)
-
-Encoded completely **data-free** (no Hessians, no imatrix) on a single RTX 2080 SUPER (`35.6M params/sec`, `< 1 GiB` host RAM, **16.3 minutes** for all 34.80B encoded weights):
-- **`TRELLIS35` (MoE + Dense):** Encodes all 123 3D MoE expert tensors (`33.02B`) **and** all 391 major 2D dense projections (`1.78B`: `attn_qkv_gate`, `ssm_out`, `attn_q/k/v/output`, `ffn_*_shexp`, `hc_*`), while keeping `output.weight` (`lm_head`), `token_embd.weight`, routers (`F32`), and indexers/PLE (`BF16`) untouched.
-- **`TRELLIS3` (MoE only):** Earlier run encoding only the 33.02B MoE experts and leaving dense layers in `Q8_0`.
-
-| Model | Shard 1 | Total (+10.73 GiB PLE) | `pp128` (tok/s) | `tg128` (tok/s) | WikiText-2 PPL (4,096 tok) | `perf` Mem Stalls / IPC |
-|---|---:|---:|---:|---:|---:|---|
-| **`TRELLIS35` (MoE + dense, data-free)** ★ | **15.86 GiB** | **26.58 GiB** | **74.96–75.65** | **11.42–12.56** | **7.22 ± 0.42** | **38.6% / 1.08** |
-| **`UD-TRELLIS` (v2 mixed `T25`+`T35`, data-free)** ★ | **13.12 GiB** | **23.84 GiB** | **76.32 ± 0.57** | **11.41 ± 0.11** | **7.55 ± 0.45** | — |
-| `TRELLIS3` (MoE only + Q8_0 dense, data-free) | 14.95 GiB | 25.67 GiB | 68.56 | 9.41 | 7.67 ± 0.45 | 57.5% / 0.71 |
-| `UD-Q3_K_XL` (Unsloth imatrix) | 18.03 GiB | 28.75 GiB | 63.42 | 9.37 | 7.01 ± 0.39 | — |
-| `UD-Q4_K_M` (Unsloth imatrix) | 22.04 GiB | 32.76 GiB | 65.14 | 9.18 | 7.41 ± 0.44 | 64.0% / 0.56 |
-
-- **`TRELLIS35` strictly Pareto-dominates Unsloth's imatrix `UD-Q4_K_M` across every single metric — completely data-free:**
-  - **`+36.8%` faster token generation** (`12.56` vs `9.18 tok/s`; `11.42` vs `11.41` back-to-back with `UD-TRELLIS`),
-  - **`+15.1%` faster prompt processing** (`74.96` vs `65.14 tok/s`),
-  - **`6.18 GiB` smaller Shard 1** (`15.86` vs `22.04 GiB`, `-28.0%`),
-  - **Better WikiText-2 perplexity** (`7.22 ± 0.42` vs `7.41 ± 0.44`),
-  - **Nearly 2× higher IPC** (`1.08` vs `0.56`) and **25.4 pp lower memory stalls** (`38.6%` vs `64.0%`).
-- **`UD-TRELLIS` (`13.12 GiB` Shard 1, encoded in 9.2 min on RTX 2080 SUPER)** applies our `imatrix` sensitivity hierarchy (keeping sensitive `ffn_down_exps` in `TRELLIS35-128`, major 2D dense layers in `TRELLIS35-256`, and dropping redundant `ffn_gate_exps` + `ffn_up_exps` (`22.01B` params) to `TRELLIS25` @ `2.5625 bpw`):
-  - **Shaves another `2.74 GiB` off `TRELLIS35` (`-8.92 GiB` / `-40.5%` vs `UD-Q4_K_M`)** while staying within `0.14` PPL of `UD-Q4_K_M` (`7.55` vs `7.41`) and beating `TRELLIS3` (`7.67`) on both size and quality!
-  - On **DDR5 AVX-512 CPU** and **Radeon 780M iGPU**, `UD-TRELLIS` beats `TRELLIS35` on both `pp` and `tg` (see Sections 3 & 4 below).
-
-### 2b. v2 `QK=256` (32-Lane) Formats on `dpx` DDR4 AVX2 (`LFM3-1.7B`, `-t 8 -fa 1 -p 128 -n 128 -r 3`)
-
-Halving per-block scale overhead (`QK=128 → 256`) + adding `1.18×` optimal encoder loading (`+0.32–0.36 dB` free quality) + zero-spill AVX2 kernels (`0` stack vmovs):
-
-| Quantization (`LFM3-1.7B`, i7-9700KF DDR4 AVX2) | Bits/Weight | Size | `pp128` (tok/s) | `tg128` (tok/s) | WikiText-2 PPL (`wikitext2_test.txt`, 6,144 tok, `-fa 1`) |
-|---|---:|---:|---:|---:|---:|
-| `F16` | 16.000 | 3.22 GiB | 211.55 | 10.40 | 17.76 ± 0.98 |
-| `Q4_0` | 4.500 | 993.13 MiB | 237.35 | 31.49 | — |
-| `TRELLIS35` (`QK=128`, 65K Hessian-GPTQ) | 3.625 | 840.71 MiB | 259.81 | 33.71–34.85 | 18.58 ± 1.04 |
-| **`TRELLIS35-256` (`QK=256`, 11s data-free + `1.18×`)** ★ | **3.5625** | **829.79 MiB** | **262.28** | **34.18–34.37** | **19.44 ± 1.10** |
-| **`TRELLIS25` (`QK=256`, 11s data-free + `1.18×`)** | **2.5625** | **655.04 MiB** | **266.00** | **39.76** *(single-model)* | 46.12 ± 2.98 *(dense 1.7B; built for MoE `gate`/`up`)* |
-| `TRELLIS2` (`QK=128`, 65K Hessian-GPTQ) | 2.125 | 578.59 MiB | 265.10 | 40.82 | — |
-
-### 3. DDR5 + AVX-512 VNNI Validation: `LFM3-1.7B` on AMD Ryzen 7 8845HS (8 cores, DDR5 `51.90 GB/s`, `-t 8 -fa 1`)
-
-Even on `51.9 GB/s` DDR5, Zen 4 (`6` dispatch slots/cycle) spends **`81.4%` of pipeline slots stalled on backend/memory (`84.7%` total idle, `0.91` IPC)** running `Q4_0`. With **v2 `QK=256` 32-lane single-ZMM AVX-512 VNNI** (eliminating cross-row ZMM packing overhead — `+17–19%` L2 compute ceiling!), `TRELLIS35-256` and `TRELLIS25` pull far ahead of `Q4_0` and `TRELLIS35-128` on **both `pp128` and `tg128`**:
-
-| Quantization (`LFM3-1.7B`, Zen 4 DDR5, `-t 8 -fa 1`) | Size | `pp128` (tok/s) | `tg128` (tok/s) | vs `Q4_0` (`tg128`) |
-|---|---:|---:|---:|---:|
-| `Q4_0` (AVX-512) | 993.13 MiB | 348.35 | 43.53 | baseline |
-| `TRELLIS35` (`QK=128`, AVX-512 VNNI) | 840.71 MiB | 397.22 | 47.39 | `+8.9%` |
-| **`TRELLIS35-256` (`QK=256`, 32-lane ZMM)** ★ | **829.79 MiB** | **403.64** (`+15.9%`) | **50.77** (`+7.1%` vs `128`) | **`+16.6%`** |
-| **`TRELLIS25` (`QK=256`, 32-lane ZMM)** ★ | **655.04 MiB** | **512.12** (`+47.0%`) | **54.67** | **`+25.6%`** |
-| `TRELLIS2` (`QK=128`, AVX-512 VNNI) | 578.59 MiB | 335.33 | 54.48–56.06 | `+25.2%` |
-
-### 4. Native Vulkan iGPU & GPU Acceleration (`-DGGML_VULKAN=ON`)
-
-Integrated GPUs share the exact same DDR4/DDR5 memory wall as CPUs — but pack 3–10× more compute. Offloading Trellis (`QK=128` and `QK=256`) to an iGPU via our native `ggml-vulkan` shaders unlocks the full DDR5 bandwidth advantage on both dense and 35B MoE models:
-
-#### `LFM3-1.7B` on AMD Radeon 780M iGPU (RDNA 3, UMA DDR5, `-ngl 99 -fa 1`)
-| Quantization | Size | `tg128` (tok/s) | vs `Q4_0` | vs `Q4_K_M` | `pp128` (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| `Q4_K_M` | 1.02 GiB | 63.62 | `-3.7%` | baseline | 1,104.7 |
-| `Q4_0` | 993.13 MiB | 66.22 | baseline | `+4.1%` | 1,317.3 |
-| `TRELLIS35` (`QK=128`) | 840.71 MiB (`-152 MiB`) | 67.44–67.81 | `+2.4%` | `+6.6%` | 751.9 |
-| **`TRELLIS35-256` (`QK=256`, zero K-split)** ★ | **829.79 MiB** (`-163 MiB`) | **70.67** (`+4.8%` vs `128`) | **`+6.7%`** | **`+11.1%`** | **754.9** |
-| **`TRELLIS25` (`QK=256`, zero K-split)** ★ | **655.04 MiB** (`-338 MiB`) | **80.99** | **`+22.3%`** | **`+27.3%`** | **766.9** |
-| `TRELLIS2` (`QK=128`) | 578.59 MiB (`-415 MiB`) | 81.29–81.69 | `+23.4%` | `+28.4%` | 757.3–775.5 |
-
-#### `Qwen4-35B-A3B` (`56.38B` Total) on a 32 GiB Mini-PC (`loowr-nix`)
-Unsloth's `UD-Q4_K_M` (~33–34 GiB) doesn't fit in 32 GiB RAM. Both `TRELLIS35` (`26.58 GiB`) and **`UD-TRELLIS` (`23.84 GiB`)** fit completely and offload all layers (`-ngl 99`) to the Radeon 780M iGPU:
-
-| Model / Backend (`loowr-nix`, `-fa 1 -p 128 -n 64`) | Total Size | `pp128` (tok/s) | `tg64` (tok/s) | Speedup vs CPU `TRELLIS35` |
+| Format | GGML ID | Block (`QK`) | Bits/Weight | Status & Intended Use |
 |---|---:|---:|---:|---|
-| `TRELLIS35` — Ryzen 7 8845HS CPU (8c AVX-512) | 26.58 GiB | 38.69 | 14.51 | baseline |
-| **`UD-TRELLIS` — Ryzen 7 8845HS CPU (8c AVX-512)** | **23.84 GiB** | **48.21** (`+24.6%`) | **15.47** (`+6.6%`) | `1.07×` tg / `1.25×` pp |
-| `TRELLIS35` — AMD Radeon 780M iGPU (`Vulkan`) | 26.58 GiB | 102.25 | 23.13 | `1.59×` tg / `2.64×` pp |
-| **`UD-TRELLIS` — AMD Radeon 780M iGPU (`Vulkan`)** ★ | **23.84 GiB** | **113.28** (`+10.8%`) | **23.70** (`+2.5%`) | **`1.63×` tg / `2.93×` pp** |
-
-#### Other Tested GPUs (`LFM3-1.7B`, `-ngl 99 -fa 1`)
-| GPU | Memory / TDP | `Q4_0` `tg128` / `pp128` | `Q4_K_M` `tg128` / `pp128` | `TRELLIS35` `tg128` / `pp128` | `TRELLIS2` `tg128` / `pp128` | Takeaway |
-|---|---|---:|---:|---:|---:|---|
-| **Intel Iris Xe** (i5-1135G7) | DDR4 UMA / 15W | `18.46` / `491.0` | `15.78` / `283.0` | **`15.37`** / `107.0` *(CPU was `13.75`!)* | **`17.80`** / `107.2` (**`+12.8%`** vs `Q4_K_M`) | iGPU lifts `TRELLIS35` `+11.8%` over the 4c 15W CPU & beats `Q4_K_M` with `TRELLIS2`; throttles under 15W package limit. |
-| **RTX 2080 SUPER** (Turing) | 496 GB/s GDDR6 / 250W | `219.1` / `5,744` | `222.1` / `6,274` | `146.9` / **`3,334`** | `158.8` / **`3,838`** | Roofline confirmation: on 496 GB/s GDDR6, standard `Q4` isn't as bandwidth-starved as DDR4/DDR5 UMA. |
+| `TRELLIS35` | `47` | 128 (16 lanes) | 3.625 | **Recommended.** Usable daily driver (~`Q4_0` quality on `LFM3-1.7B`; matches/beats `UD-Q4_K_M` PPL with zero loops on `Qwen4-35B-A3B`). |
+| `TRELLIS35_256` | `50` | 256 (32 lanes) | 3.5625 | **Usable (2nd tier data-free).** Faster than `TRELLIS35` on AVX-512 and Radeon 780M; slightly softer nuance than Hessian-GPTQ `TRELLIS35` on 1.7B. |
+| `TRELLIS25` | `49` | 256 (32 lanes) | 2.5625 | **Experimental.** Unusable on all layers of a 1.7B dense model. Tested on MoE `gate`/`up` experts (`UD-TRELLIS`), where it cuts size further but introduces greedy repetition loops. |
+| `TRELLIS3` | `44` | 128 (16 lanes) | 3.125 | **Legacy v1** 1D trellis; superseded by `TRELLIS35`. |
+| `TRELLIS2` | `46` | 128 (16 lanes) | 2.125 | **Benchmark artifact only.** Unusable for real chat or coding on 1.7B (severe hallucinations and loops). |
 
 ---
 
-## Will Trellis Speed Up *Your* Hardware? The Roofline Formula
+## Benchmarks
 
-Not every CPU benefits equally. Token generation hits a hard roofline between your RAM bandwidth $B_{\text{mem}}$ (GB/s) and the decoder's in-cache compute rate $C_{\text{decode}}$ (Gweights/s):
+Every table below uses the same column layout so speed is always shown alongside file size, apples-to-apples WikiText-2 perplexity, and qualitative behavior.
+
+- **`LFM3-1.7B` WikiText-2 PPL:** All 7 models measured on the identical file (`wikitext2_test.txt`, `--chunks 12`, 6,144 tokens, `-fa 1`). Lower is better.
+- **`Qwen4-35B-A3B` WikiText-2 PPL:** All 5 models measured on the identical file (`wikitext2_test.txt`, `--chunks 8`, 4,096 tokens, `-fa 1`). Lower is better.
+- **Throughput:** Measured with `llama-bench -fa 1 -p 128 -n 128 -r 3` (except `loowr-nix` Qwen4 which used `-n 64 -r 2`).
+
+### 1. `LFM3-1.7B` — Desktop DDR4 CPU (Intel i7-9700KF, 8t AVX2, 37.5 GB/s)
+
+| Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+|---|---:|---:|---|---:|---:|
+| `F16` | 3.22 GiB | 17.76 ± 0.98 | Reference | 211.55 | 10.40 |
+| `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 267.83 | 30.33 |
+| `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 237.35 | 31.49 |
+| `TRELLIS35` *(65K GPTQ)* | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 259.81 | 33.71 |
+| `TRELLIS35-256` *(11s data-free)* | 830 MiB | 19.44 ± 1.10 | Usable (softer nuance) | 262.28 | 34.37 |
+| `TRELLIS25` *(11s data-free)* | 655 MiB | 46.12 ± 2.98 | Unusable (loops/fails) | 266.00 | 39.76 |
+| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 265.10 | 40.82 |
+
+*Notes:*
+- `Q4_K_M` (`17.53`) vs `F16` (`17.76`) is within the `±0.96` standard error on 12 chunks.
+- `TRELLIS35` matches `Q4_0` on perplexity (`18.58` vs `18.60`) while being 15% smaller and faster (`+7%` `tg128`, `+9%` `pp128`). Compared to `Q4_K_M`, it is faster at `tg128` (`+11%`) and 19% smaller, but **worse on perplexity (`18.58` vs `17.53`)** and slightly slower on `pp128`.
+- `TRELLIS25` and `TRELLIS2` are included only to show the speed-vs-quality cliff; neither is usable for real work.
+
+### 2. `LFM3-1.7B` — Mini-PC DDR5 CPU (AMD Ryzen 7 8845HS, 8t AVX-512 VNNI, 51.9 GB/s)
+
+| Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+|---|---:|---:|---|---:|---:|
+| `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 333.29 | 43.49 |
+| `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 348.35 | 43.53 |
+| `TRELLIS35` *(65K GPTQ)* | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 397.22 | 47.39 |
+| `TRELLIS35-256` *(11s data-free)* | 830 MiB | 19.44 ± 1.10 | Usable (softer nuance) | 403.64 | 50.77 |
+| `TRELLIS25` *(11s data-free)* | 655 MiB | 46.12 ± 2.98 | Unusable (loops/fails) | 512.12 | 54.67 |
+| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 335.33 | 54.48 |
+
+*Notes:* On AVX-512, 32-lane `QK=256` fits in a single ZMM register (`+7.1%` `tg128` over `TRELLIS35-128`, `+16.6%` over `Q4_0`), though the data-free `TRELLIS35-256` build trades `+0.86` PPL vs Hessian-GPTQ `TRELLIS35` (`+1.91` vs `Q4_K_M`).
+
+### 3. `LFM3-1.7B` — Vulkan GPUs (`-DGGML_VULKAN=ON -ngl 99 -fa 1`)
+
+#### AMD Radeon 780M iGPU (RDNA 3, DDR5 UMA)
+
+| Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+|---|---:|---:|---|---:|---:|
+| `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 1,104.7 | 63.62 |
+| `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 1,317.3 | 66.22 |
+| `TRELLIS35` *(65K GPTQ)* | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 751.9 | 67.44 |
+| `TRELLIS35-256` *(11s data-free)* | 830 MiB | 19.44 ± 1.10 | Usable (softer nuance) | 754.9 | 70.67 |
+| `TRELLIS25` *(11s data-free)* | 655 MiB | 46.12 ± 2.98 | Unusable (loops/fails) | 766.9 | 80.99 |
+| `TRELLIS2` *(65K GPTQ)* | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 757.3 | 81.29 |
+
+*Note:* On Radeon 780M, `TRELLIS35-256` beats `Q4_0` (`+6.7%`) and `Q4_K_M` (`+11.1%`) on decode (`tg128`), but **prompt processing (`pp128`) is 32–43% slower than `Q4_K_M`/`Q4_0`** because prefill is compute-bound on the iGPU.
+
+#### Intel Iris Xe (i5-1135G7, 15W DDR4 UMA) & NVIDIA RTX 2080 SUPER (496 GB/s GDDR6)
+
+Where Trellis **does not** beat Q4:
+
+| Device / Model | Size | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+|---|---:|---:|---|---:|---:|
+| Iris Xe — `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 283.0 | 15.78 |
+| Iris Xe — `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 491.0 | 18.46 |
+| Iris Xe — `TRELLIS35` | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 107.0 | 15.37 |
+| Iris Xe — `TRELLIS2` | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 107.2 | 17.80 |
+| RTX 2080 SUPER — `Q4_K_M` | 1.02 GiB | 17.53 ± 0.96 | Best quality | 6,274 | 222.1 |
+| RTX 2080 SUPER — `Q4_0` | 993 MiB | 18.60 ± 1.03 | Usable | 5,744 | 219.1 |
+| RTX 2080 SUPER — `TRELLIS35` | 841 MiB | 18.58 ± 1.04 | Usable (~`Q4_0`) | 3,334 | 146.9 |
+| RTX 2080 SUPER — `TRELLIS2` | 579 MiB | 35.26 ± 2.14 | Unusable (hallucinates) | 3,838 | 158.8 |
+
+*Notes:* On the 15W Iris Xe laptop, `TRELLIS35` beats the 4-core CPU (`15.37` vs `13.75 tok/s`), but still trails `Q4_0` (`18.46`) and takes a large `pp128` hit (`107` vs `491`) under the 15W package limit. On the 496 GB/s GDDR6 RTX 2080 SUPER, standard Q4 is not bandwidth-starved, so Trellis's extra decode math is a pure slowdown.
+
+---
+
+### 4. `Qwen4-35B-A3B` (56.38B Total, +10.73 GiB Shared PLE Shard 2)
+
+#### Desktop DDR4 CPU (Intel i7-9700KF, 8t AVX2, `-t 8 -fa 1`)
+
+| Model | Total Size *(Shard 1)* | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
+|---|---:|---:|---|---:|---:|
+| `UD-Q4_K_M` *(Unsloth imatrix)* | 32.76 GiB *(22.04)* | 7.41 ± 0.44 | Best prose, zero loops | 65.14 | 9.18 |
+| `UD-Q3_K_XL` *(Unsloth imatrix)* | 28.75 GiB *(18.03)* | 7.01 ± 0.39 | Lowest PPL *(not prompt-tested)* | 63.42 | 9.37 |
+| `TRELLIS35` *(MoE+dense, data-free)* | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | Usable, zero loops | 75.65 | 11.42–12.56 |
+| `TRELLIS3` *(MoE only, data-free)* | 25.67 GiB *(14.95)* | 7.67 ± 0.45 | Superseded by `TRELLIS35` | 68.56 | 9.41 |
+| `UD-TRELLIS` *(mixed `T25`+`T35`, data-free)* | 23.84 GiB *(13.12)* | 7.55 ± 0.45 | Experimental (greedy loops) | 76.32 | 11.41 |
+
+#### 32 GiB Mini-PC (`loowr-nix`, Ryzen 7 8845HS CPU vs Radeon 780M iGPU, `-fa 1 -p 128 -n 64`)
+
+`UD-Q4_K_M` (`32.76 GiB`) does not fit in 32 GiB RAM. Both Trellis builds fit and offload completely (`-ngl 99`) to the Radeon 780M iGPU:
+
+| Model / Backend | Total Size *(Shard 1)* | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg64` (tok/s) |
+|---|---:|---:|---|---:|---:|
+| `TRELLIS35` — Ryzen 7 8845HS CPU (`-ngl 0 -t 8`) | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | Usable, zero loops | 38.69 | 14.51 |
+| `UD-TRELLIS` — Ryzen 7 8845HS CPU (`-ngl 0 -t 8`) | 23.84 GiB *(13.12)* | 7.55 ± 0.45 | Experimental (greedy loops) | 48.21 | 15.47 |
+| `TRELLIS35` — Radeon 780M iGPU (`-ngl 99`) | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | Usable, zero loops | 102.25 | 23.13 |
+| `UD-TRELLIS` — Radeon 780M iGPU (`-ngl 99`) | 23.84 GiB *(13.12)* | 7.55 ± 0.45 | Experimental (greedy loops) | 113.28 | 23.70 |
+
+*Notes:*
+- **`TRELLIS35` (`26.58 GiB`) is the recommended `Qwen4-35B-A3B` build.** Compared to `UD-Q4_K_M`, it is 6.2 GiB smaller, faster (`+24–37%` `tg128`, `+16%` `pp128` on DDR4), slightly lower on WikiText-2 PPL (`7.22` vs `7.41`, within error bars), and produced zero repetition loops. However, `UD-Q3_K_XL` still had lower PPL (`7.01`), and `UD-Q4_K_M` produced richer prose in qualitative tests.
+- **`UD-TRELLIS` (`23.84 GiB`) is NOT recommended as a clean daily driver.** Even though its PPL (`7.55`) is close to `UD-Q4_K_M` (`7.41`) and it is faster on Zen 4 / 780M, raw greedy prompt testing exposed exact repetition loops (see below).
+
+---
+
+## Qualitative Reality Check (What Actually Failed)
+
+Perplexity hides failure modes. All `LFM3-1.7B` models were tested on 8 greedy prompts (`--temp 0`, `repeat_penalty = 1.0`: factual QA, arithmetic, syllogism logic, Python `is_prime`, science, formatted list, story continuation, technical explanation) and all `Qwen4-35B-A3B` models on 6 greedy prompts (factual QA, multi-step train math, logic trap, Python `merge_intervals`, technical explanation, primes list):
+
+- **`LFM3-1.7B-TRELLIS35` (`841 MiB`, 65K GPTQ):** Matches `Q4_0` in practice — zero wrong answers on P1–P6, only minor continuation bleed (e.g., appending an extra function after solving `is_prime`). Story continuation (P7) looped on every model including `F16` at `--temp 0`.
+- **`LFM3-1.7B-TRELLIS35-256` (`830 MiB`, 11s data-free):** Clean syntax and passes P2–P6 + P8, but noticeably softer on factual detail without calibration data (e.g., explains Canberra as *"moved from Melbourne due to its rapid growth"* instead of the Sydney/Melbourne compromise).
+- **`LFM3-1.7B-TRELLIS25` (`655 MiB`, 11s data-free) — UNUSABLE:** Fails coding (`return all(0, 1, 2, 3, ..., 28,`), fails European capitals (`"The capital of the United States" (i.e., "Washington")`), and loops (`"The sky is blue because of the presence of the sky's blue color."`, `"(1) (2) (3) ... (32)"`).
+- **`LFM3-1.7B-TRELLIS2` (`579 MiB`, 65K GPTQ) — UNUSABLE:** Severe hallucinations (`"Sydney is a city in New South America"`, `"The sky is blue because it contains a lot of water"`) and degenerate loops (`"# # # # # # ..."`).
+- **`Qwen4-35B-A3B-TRELLIS35` (`15.86 GiB` Shard 1):** Zero repetition loops across all 6 prompts; correct on factual QA, logic, primes, and step-by-step math setup (drifted into follow-up questions after one correct sentence on P5).
+- **`Qwen4-35B-A3B-UD-TRELLIS` (`13.12 GiB` Shard 1) — EXPERIMENTAL:** First-pass factual and logic answers were right, but under raw greedy decoding (`repeat_penalty = 1.0`) it entered exact verbatim repetition loops on P1 (repeating the Canberra Q&A 3×) and P3 (printing `Score: 1.000000` and repeating the prompt), whereas neither `UD-Q4_K_M` nor `TRELLIS35` looped.
+
+---
+
+## Will Trellis Speed Up Your Hardware?
+
+Token generation hits a roofline between RAM bandwidth $B_{\text{mem}}$ (GB/s) and the decoder's in-cache compute ceiling $C_{\text{decode}}$ (Gweights/s):
 
 $$\text{bpw}^* = \frac{8 \cdot B_{\text{mem}}}{C_{\text{decode}}}$$
 
-- **Above $\text{bpw}^*$**: your CPU is **memory-bound** — shrinking `bpw` gives near-linear token-generation speedup.
-- **Below $\text{bpw}^*$**: your CPU is **compute-bound** — shrinking `bpw` further saves RAM but will **not** speed up decoding.
+- If a format's bits/weight is **above $\text{bpw}^*$**, decoding is memory-bound and reducing `bpw` speeds up token generation.
+- If it is **below $\text{bpw}^*$**, decoding is compute-bound and reducing `bpw` saves RAM without speeding up decoding.
 
 ![Measured Hardware Roofline: DDR4 Coffee Lake vs DDR5 Zen 4](assets/trellis_hardware_roofline.png)
 
-Measured directly with [`tools/trellis_advisor.c`](tools/trellis_advisor.c):
+Run the standalone probe [`tools/trellis_advisor.c`](tools/trellis_advisor.c) on your machine to check your actual numbers before building:
 
-| System | CPU / RAM | B<sub>mem</sub> | C<sub>Q4_0</sub> (`bpw*`) | C<sub>T3-1D</sub> (`bpw*`) | C<sub>T2/T35-2D</sub> (`bpw*`) | Measured `LFM3-1.7B` `tg128` Verdict |
-|---|---|---:|---:|---:|---:|---|
-| **Desktop DDR4** | i7-9700KF (8t) / DDR4 | 37.53 GB/s | 231.7 Gw/s (`1.30`) | 83.8 Gw/s (`3.58`) | **117.0 Gw/s (`2.57`)** | **Memory-bound sweet spot!** `TRELLIS35` (`34.2`) & `TRELLIS2` (`40.1`) beat `Q4_0` (`31.3`) / `Q4_K_M` (`30.5`) / `Q2_K` (`37.8`). |
-| **Mini-PC DDR5** | Ryzen 7 8845HS (8t) / DDR5 | 51.90 GB/s | 83.5 Gw/s (`4.97`) | 55.8 Gw/s (`7.44`) | 89.9 Gw/s (`4.62`) | **Still 81% memory-stalled on `Q4_0`!** With **AVX-512 VNNI**, `TRELLIS35` (`49.0` tg128, `328.2` pp128) beats BOTH `Q4_0` (`44.2` / `323.8`) and `Q4_K_M` (`44.8` / `320.9`), and `TRELLIS2` hits `56.1` tg128 & `335.3` pp128 (#1 fastest prefill!). |
+```bash
+gcc -O3 -march=native -fopenmp tools/trellis_advisor.c -lm -o trellis_advisor
+./trellis_advisor
+```
 
 ---
 
 ## Quick Start
 
-### 1. Probe Your CPU First
-```bash
-gcc -O3 -march=native -fopenmp tools/trellis_advisor.c -lm -o trellis_advisor
-./trellis_advisor
-```
-It measures your real multi-threaded memory bandwidth, L2-resident decode ceilings for `Q4_0`, `TRELLIS-1D`, and `TRELLIS-2D`, computes your exact $\text{bpw}^*$, and tells you whether Trellis will accelerate your machine.
+### 1. Patch, Build & Test `llama.cpp`
 
-### 2. Patch, Build & Verify `llama.cpp`
-The patch [`patches/llama-trellis.patch`](patches/llama-trellis.patch) applies cleanly on top of `llama.cpp` commit `372dc5c` (21 files: `QK=128` + `QK=256` CPU AVX2/AVX-512 VNNI + scalar fallbacks + native `ggml-vulkan` shaders, zero compiler warnings).
+[`patches/llama-trellis.patch`](patches/llama-trellis.patch) applies cleanly on `llama.cpp` commit `372dc5c` (21 files: `QK=128` + `QK=256` CPU AVX2 / AVX-512 VNNI / scalar + `ggml-vulkan` shaders).
+
 ```bash
 git clone https://github.com/ggml-org/llama.cpp llama-trellis
 cd llama-trellis
 git checkout 372dc5c
 git apply /path/to/trellis-llm/patches/llama-trellis.patch
 
-# CPU-only build (AVX2 / AVX-512 VNNI):
+# CPU-only (AVX2 / AVX-512 VNNI):
 cmake -B build -DCMAKE_BUILD_TYPE=Release
-# Or add -DGGML_VULKAN=ON for AMD Radeon / Intel Iris Xe / NVIDIA Vulkan acceleration:
+# Or enable Vulkan iGPU/GPU support:
 # cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON
 
-# Target the CLI binaries directly to avoid web-UI asset build steps
-# (On NixOS, prefix with NIX_ENFORCE_NO_NATIVE=0 so -march=native enables AVX2/AVX-512!)
+# Build CLI targets directly (skips web-UI asset build)
+# On NixOS, prefix with NIX_ENFORCE_NO_NATIVE=0 so -march=native isn't stripped.
 cmake --build build --target llama-bench llama-completion llama-perplexity -j $(nproc)
 
-# Verify bit-exactness across all 7 C unit tests (QK=128 & QK=256 GEMV, SGEMM, MoE SGEMM)
+# Run all 7 C bit-exactness unit tests
 /path/to/trellis-llm/tests/run_tests.sh .
 ```
 
-### 3. Download Pre-Encoded Models (or Encode Your Own)
+### 2. Download Models (or Encode Your Own)
 
-**Ready-to-run GGUFs on Hugging Face** (require the patched `llama-trellis` binaries above):
-- **[`loowr/LFM3-1.7B-TRELLIS-GGUF`](https://huggingface.co/loowr/LFM3-1.7B-TRELLIS-GGUF)** — `LFM3-1.7B-TRELLIS35.gguf` (`841 MiB`, recommended) & `LFM3-1.7B-TRELLIS2.gguf` (`579 MiB`)
-  ```bash
-  hf download loowr/LFM3-1.7B-TRELLIS-GGUF LFM3-1.7B-TRELLIS35.gguf --local-dir .
-  ```
-- **[`loowr/Qwen4-35B-A3B-TRELLIS35-GGUF`](https://huggingface.co/loowr/Qwen4-35B-A3B-TRELLIS35-GGUF)** — complete 2-shard `TRELLIS35` MoE + dense quantization (`26.58 GiB` total)
-  ```bash
-  hf download loowr/Qwen4-35B-A3B-TRELLIS35-GGUF --local-dir ./qwen4-trellis35
-  ```
+Pre-encoded GGUFs on Hugging Face (require the patched binaries above):
+- **[`loowr/LFM3-1.7B-TRELLIS-GGUF`](https://huggingface.co/loowr/LFM3-1.7B-TRELLIS-GGUF)** — `LFM3-1.7B-TRELLIS35.gguf` (`841 MiB`, recommended). *(The `TRELLIS2` file in this repo is a speed-benchmark artifact only — unusable for chat.)*
+- **[`loowr/Qwen4-35B-A3B-TRELLIS35-GGUF`](https://huggingface.co/loowr/Qwen4-35B-A3B-TRELLIS35-GGUF)** — complete 2-shard `TRELLIS35` MoE + dense quantization (`26.58 GiB` total).
 
-**Or encode your own model (CUDA GPU):**
+Encoding your own model requires a CUDA GPU (`pip install -r requirements.txt`):
 ```bash
-pip install -r requirements.txt
+# Generic streaming F16/Q8_0 -> TRELLIS35 encoder (< 1 GiB host RAM, ~35-39M params/s on RTX 2080 SUPER)
+python encoders/encode_gguf_trellis35.py \
+    --in-gguf  model-Q8_0.gguf \
+    --out-gguf model-TRELLIS35.gguf
 ```
-- **Any F16 or Q8_0 GGUF model (generic streaming Triton CUDA `TRELLIS35`, `< 1 GiB` host RAM, 35–39M params/sec):**
-  ```bash
-  python encoders/encode_gguf_trellis35.py \
-      --in-gguf  model-Q8_0.gguf \
-      --out-gguf model-TRELLIS35.gguf
-  ```
-- **Dense models with full-rank Hessian-GPTQ (`LFM3-1.7B`):**
-  ```bash
-  python encoders/build_trellis35_gguf.py \
-      --in_gguf  LFM3-1.7B-F16.gguf \
-      --out_gguf LFM3-1.7B-TRELLIS35-F16emb.gguf \
-      --wt_train wikitext2_train.txt
-  # Optionally requantize token_embd/output to Q4_K with llama-quantize for minimal footprint
-  ```
-- **Other encoders in `encoders/`:**
-  - `triton_viterbi_trellis256.py` — v2 fused Triton CUDA Viterbi encoder (`90–129M params/sec` for `TRELLIS35_256`/`TRELLIS35_128`, `54–63M params/sec` for `TRELLIS25`, `1.18×` loading + exact FP16 scale refinement)
-  - `build_qwen4_ud_trellis_gguf.py` — `Qwen4-35B-A3B` streaming `UD-TRELLIS` mixed-precision encoder (`13.12 GiB` Shard 1 in `9.2 min`, `< 1 GiB` host RAM)
-  - `build_lfm3_v2_gguf.py` — fast 11-second data-free `LFM3-1.7B` `TRELLIS35-256` / `TRELLIS25` encoder
-  - `build_qwen4_trellis35_gguf.py` — `Qwen4-35B-A3B` MoE + dense `TRELLIS35` encoder (`triton_viterbi_trellis35.py`)
-  - `build_qwen4_trellis3_gguf.py` — `Qwen4-35B-A3B` MoE-only `TRELLIS3` encoder (`triton_viterbi_trellis3.py`)
-  - `build_trellis3_v2_gguf.py` / `build_trellis2_gguf.py` — `TRELLIS3` (`3.125 bpw`) and `TRELLIS2` (`2.125 bpw`) Hessian-GPTQ encoders
+See `encoders/` for the Hessian-GPTQ `LFM3` encoders (`build_trellis35_gguf.py`), v2 `QK=256` Triton kernels (`triton_viterbi_trellis256.py`), and `Qwen4` scripts (`build_qwen4_trellis35_gguf.py`, `build_qwen4_ud_trellis_gguf.py`).
 
-### 4. Benchmark & Run
+### 3. Run & Benchmark
+
 ```bash
-# Throughput benchmark (pp128 & tg128)
 ./build/bin/llama-bench -m LFM3-1.7B-TRELLIS35.gguf -t 8 -fa 1 -p 128 -n 128
-
-# Non-interactive text generation (-no-cnv avoids interactive TTY hang)
 ./build/bin/llama-completion -m LFM3-1.7B-TRELLIS35.gguf -t 8 -fa 1 -n 128 -no-cnv -p "Explain why DDR4 limits LLM inference:" </dev/null
-
-# Perplexity evaluation
 ./build/bin/llama-perplexity -m LFM3-1.7B-TRELLIS35.gguf -t 8 -fa 1 -f wikitext2_test.txt --chunks 12
 ```
 
 ---
 
-## Honest Pros & Cons
+## Limitations & Tradeoffs
 
-### Pros
-- **Strict Pareto win on both DDR4 (AVX2) and DDR5 (AVX-512 VNNI) CPUs (`TRELLIS35`):** Beats `Q4_0` across every single metric (size, `pp128`, `tg128`, PPL) on `LFM3-1.7B` on both Coffee Lake DDR4 and Zen 4 DDR5, and beats Unsloth's imatrix `UD-Q4_K_M` on `Qwen4-35B-A3B` across every metric (`+36.8%` `tg128`, `+15.1%` `pp128`, `-6.18 GiB`, `7.22` vs `7.41` PPL) completely data-free.
-- **Zero lookup tables in memory:** The entire Gaussian codebook is 16 bytes permanently resident in a single YMM/ZMM register (`VPSHUFB`), eliminating L1/L2 cache thrashing from LUT fetches.
-- **Fast prompt processing (`pp128`):** The `u = w + 96` unsigned-offset `int8` L1-tiled SGEMM (`4×3` `vpmaddubsw` on AVX2; `4×6` `vpdpbusd` VNNI on AVX-512, plus scattered-pointer `mul_mat_id` for MoE) runs at `267–280 tok/s` (DDR4 AVX2) / `328–335 tok/s` (DDR5 AVX-512) on `LFM3-1.7B` and `74.96 tok/s` on `Qwen4-35B-A3B` — beating `Q4_0`, `Q4_K_M`, and `UD-Q4_K_M`.
-- **Scales cleanly to 35B+ MoE models:** The fused Triton CUDA `TRELLIS35` Viterbi kernel encodes 34.8B parameters (MoE + dense) in 16.3 minutes on an 8 GiB consumer GPU (RTX 2080 SUPER) using `< 1 GiB` host RAM.
-- **Hardware-aware predictability:** `trellis_advisor.c` probes your CPU/RAM balance in 2 seconds.
-- **Native Vulkan iGPU & GPU backend (`-DGGML_VULKAN=ON`):** Works out of the box on AMD Radeon iGPUs (`67.81` / `81.69 tok/s` on 780M, `23.13 tok/s` on 35B MoE), Intel Iris Xe (Mesa ANV), and NVIDIA GPUs — using persistent pinned 16 KB LDS LUTs, random-access 2-chunk K-parallelism, and Matrix Core (`KHR_coopmat` / `NV_coopmat2`) prefill.
-- **Self-contained C/SIMD + GLSL patch:** 17 files with AVX-512 VNNI, AVX2, portable scalar fallbacks, and Vulkan compute shaders for all 3 formats, bit-exact verified (`max_diff = 0.00e+00` / token-for-token exact across AMD RADV, Intel ANV, and NVIDIA).
-
-### Cons & Current Limitations
-- **Built for single-batch (`batch = 1`) local inference — NOT high-batch serving:** Because Trellis trades extra CPU decode cycles for smaller RAM reads, it **can and will reduce total throughput when batching multiple concurrent requests** (where weights are already amortized across the batch and compute, not DRAM bandwidth, is the bottleneck).
-- **x86-64 AVX2 / AVX-512 VNNI primary fast paths:** ARM NEON / Apple Silicon currently fall back to portable scalar C loops (correct, not fast); ultra-high-bandwidth unified memory (e.g. Apple M-series Max/Ultra) is already compute-bound for Trellis.
-- **Offline GPU encoding cost:** Optimal Viterbi+GPTQ encoding requires a CUDA GPU (takes ~3–4 minutes for a 1.7B model, ~16 minutes for 33B MoE data-free). It is not yet integrated into `llama-quantize` for CPU-only one-command conversion.
-- **Dimension alignment constraint:** Weight rows must satisfy `K % 128 == 0` (`QK_TRELLIS = 128`). Non-aligned tensors (biases, norms, odd projections) stay in their original precision.
-- **Not lossless:** While `TRELLIS35` beats `Q4_0` on `LFM3-1.7B` and beats `UD-Q4_K_M` on `Qwen4-35B-A3B`, it still sits slightly behind `Q4_K_M` on `LFM3-1.7B` (`25.36` vs `23.73` WikiText-2 PPL) and `UD-Q3_K_XL` (`7.22` vs `7.01` on `Qwen4-35B-A3B`), and `TRELLIS2` (`2.125 bpw`) is too lossy (`53.2` PPL) for reliable daily use on small models.
-- **Cosmetic GGUF metadata quirk:** Because our Python encoders copy the source GGUF's `general.file_type` KV header, `llama-bench` prints the source ftype label (e.g., `F16` or `Q8_0`) in its summary table even though the weight tensors are `TRELLIS35`/`TRELLIS3`/`TRELLIS2`.
+- **Single-batch only:** Trading compute for bandwidth hurts throughput whenever requests are batched or memory bandwidth is already high (e.g., GDDR6 dGPUs, Apple M-series Max/Ultra).
+- **Vulkan prefill penalty on iGPUs:** On Radeon 780M and Intel Iris Xe, `pp128` is significantly slower than `Q4_0`/`Q4_K_M` (`755` vs `1,317 tok/s` on 780M; `107` vs `491 tok/s` on Iris Xe) even when `tg128` wins.
+- **x86-64 primary fast paths:** AVX2 and AVX-512 BW+VL+VNNI are optimized; ARM NEON currently falls back to portable scalar C.
+- **CUDA GPU required for encoding:** Viterbi encoding is not integrated into `llama-quantize` for CPU-only conversion (~9–16 min on an RTX 2080 SUPER for 35B MoE).
+- **Alignment constraint:** Weight rows must be divisible by `128` (`QK=128`) or `256` (`QK=256`); other tensors stay in their original format.
+- **Cosmetic `llama-bench` label:** Encoders copy the source GGUF's `general.file_type`, so `llama-bench` displays `F16`/`Q8_0` in its model column even when weights are Trellis-quantized.
 
 ---
 
@@ -255,41 +225,39 @@ pip install -r requirements.txt
 
 ```text
 trellis-llm/
-├── README.md                              # Overview, benchmarks, quickstart, pros/cons
-├── LICENSE                                # MIT License
-├── requirements.txt                       # Python GPU encoder dependencies
+├── README.md
+├── LICENSE
+├── requirements.txt
 ├── docs/
-│   └── ARCHITECTURE_AND_JOURNEY.md        # Full research story, pivots, binary specs, roadmap
+│   └── ARCHITECTURE_AND_JOURNEY.md        # Full engineering notes, dead ends, binary specs
 ├── patches/
-│   └── llama-trellis.patch                # Clean unified diff against llama.cpp (372dc5c)
+│   └── llama-trellis.patch                # 21-file unified diff against llama.cpp (372dc5c)
 ├── encoders/
-│   ├── triton_viterbi_trellis256.py       # v2 fused Triton CUDA Viterbi kernels (T35_256 / T25 / T35_128, up to 129M/s)
-│   ├── build_qwen4_ud_trellis_gguf.py     # Qwen4-35B-A3B streaming UD-TRELLIS mixed-precision encoder (9.2 min, 13.12 GiB)
-│   ├── build_lfm3_v2_gguf.py              # Fast data-free LFM3-1.7B QK=256 encoder (T35_256 / T25)
-│   ├── encode_gguf_trellis35.py           # Generic streaming F16/Q8_0 -> TRELLIS35 GGUF encoder
-│   ├── triton_viterbi_trellis35.py        # 39M params/sec fused Triton CUDA 2D Viterbi kernel (32-bucket collapse)
-│   ├── build_qwen4_trellis35_gguf.py      # Qwen4-35B-A3B streaming MoE + dense TRELLIS35 encoder
-│   ├── triton_viterbi_trellis3.py         # 35M params/sec fused Triton CUDA 1D Viterbi kernel
-│   ├── build_qwen4_trellis3_gguf.py       # Qwen4-35B-A3B streaming MoE-only TRELLIS3 encoder
-│   ├── build_trellis35_gguf.py            # TRELLIS35-2D (3.625 bpw) Hessian-GPTQ encoder (LFM3)
-│   ├── build_trellis3_v2_gguf.py          # TRELLIS3-1D (3.125 bpw) Hessian-GPTQ encoder (LFM3)
-│   ├── build_trellis2_gguf.py             # TRELLIS2-2D (2.125 bpw) Hessian-GPTQ encoder (LFM3)
+│   ├── encode_gguf_trellis35.py           # Generic streaming F16/Q8_0 -> TRELLIS35 encoder
+│   ├── triton_viterbi_trellis256.py       # v2 Triton CUDA kernels (T35_256 / T25 / T35_128)
+│   ├── build_qwen4_ud_trellis_gguf.py     # Qwen4-35B-A3B mixed UD-TRELLIS encoder (experimental)
+│   ├── build_lfm3_v2_gguf.py              # Fast data-free LFM3 QK=256 encoder
+│   ├── triton_viterbi_trellis35.py        # v1 Triton CUDA 2D Viterbi kernel
+│   ├── build_qwen4_trellis35_gguf.py      # Qwen4-35B-A3B MoE + dense TRELLIS35 encoder
+│   ├── triton_viterbi_trellis3.py         # v1 Triton CUDA 1D Viterbi kernel
+│   ├── build_qwen4_trellis3_gguf.py       # Qwen4-35B-A3B MoE-only TRELLIS3 encoder
+│   ├── build_trellis{35,3_v2,2}_gguf.py   # LFM3 Hessian-GPTQ encoders
 │   └── lfm3_trellis_{eval,hessian}.py     # Hessian calibration & evaluation helpers
 ├── tests/
-│   ├── run_tests.sh                       # Builds and runs all 7 C bit-exactness unit tests
+│   ├── run_tests.sh                       # Runs all 7 C bit-exactness unit tests
 │   └── test_{t3_v3,t3_moe,t2,t35,t35_moe,avx512_gemv,t256}.c
 ├── tools/
-│   ├── trellis_advisor.c                  # Standalone CPU roofline & optimal-bpw* probe
+│   ├── trellis_advisor.c                  # Standalone CPU roofline & bpw* probe
 │   └── trellis_bench.c                    # Standalone AVX2 microbenchmark harness
 └── assets/
-    └── trellis_hardware_roofline.png      # DDR4 Coffee Lake vs DDR5 Zen 4 measured roofline chart
+    └── trellis_hardware_roofline.png
 ```
 
 ---
 
 ## Credits & References
 
-- **QTIP (Quantization with Trellises and Incoherence Processing):** Albert Tseng, Qingyao Sun, David Hou, Christopher De Sa — *NeurIPS 2024* (origin of compute-based LUT-free trellis codebooks + incoherence processing for LLMs).
-- **Trellis Coded Quantization (TCQ):** G. Ungerboeck (1982) & M. W. Marcellin / T. R. Fischer (1990).
-- **GPTQ:** Elias Frantar et al. (ICLR 2023) — Hessian-weighted error compensation across blocks.
+- **QTIP (Quantization with Trellises and Incoherence Processing):** Albert Tseng, Qingyao Sun, David Hou, Christopher De Sa — *NeurIPS 2024*.
+- **Trellis Coded Quantization (TCQ):** G. Ungerboeck (1982); M. W. Marcellin & T. R. Fischer (1990).
+- **GPTQ:** Elias Frantar et al. (*ICLR 2023*).
 - **`llama.cpp` / GGML:** Georgi Gerganov and contributors.
