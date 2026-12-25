@@ -108,25 +108,42 @@ Where Trellis **does not** beat Q4:
 
 | Model | Total Size *(Shard 1)* | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg128` (tok/s) |
 |---|---:|---:|---|---:|---:|
-| `UD-Q4_K_M` *(Unsloth imatrix)* | 32.76 GiB *(22.04)* | 7.41 ± 0.44 | Best prose, zero loops | 65.14 | 9.18 |
-| `UD-Q3_K_XL` *(Unsloth imatrix)* | 28.75 GiB *(18.03)* | 7.01 ± 0.39 | Lowest PPL *(not prompt-tested)* | 63.42 | 9.37 |
+| `TRELLIS35-Q6D` *(`Q6_K` dense+head, `T35` MoE)* | 27.07 GiB *(16.35)* | 6.93 ± 0.40 | Best overall, zero loops | 76.09 | 10.74 |
+| `UD-Q3_K_XL` *(Unsloth imatrix)* | 28.75 GiB *(18.03)* | 7.01 ± 0.39 | Low PPL *(not prompt-tested)* | 63.42 | 9.37 |
 | `TRELLIS35` *(MoE+dense, data-free)* | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | Usable, zero loops | 75.65 | 11.42–12.56 |
-| `TRELLIS3` *(MoE only, data-free)* | 25.67 GiB *(14.95)* | 7.67 ± 0.45 | Superseded by `TRELLIS35` | 68.56 | 9.41 |
+| `UD-Q4_K_M` *(Unsloth imatrix)* | 32.76 GiB *(22.04)* | 7.41 ± 0.44 | Good prose, zero loops | 65.14 | 9.18 |
 | `UD-TRELLIS` *(mixed `T25`+`T35`, data-free)* | 23.84 GiB *(13.12)* | 7.55 ± 0.45 | Experimental (greedy loops) | 76.32 | 11.41 |
+| `TRELLIS3` *(MoE only, data-free)* | 25.67 GiB *(14.95)* | 7.67 ± 0.45 | Superseded by `TRELLIS35` | 68.56 | 9.41 |
 
 #### 32 GiB Mini-PC (`loowr-nix`, Ryzen 7 8845HS CPU vs Radeon 780M iGPU, `-fa 1 -p 128 -n 64`)
 
-`UD-Q4_K_M` (`32.76 GiB`) does not fit in 32 GiB RAM. Both Trellis builds fit and offload completely (`-ngl 99`) to the Radeon 780M iGPU:
+`UD-Q4_K_M` (`32.76 GiB`) does not fit in 32 GiB RAM. All three Trellis builds fit and offload completely (`-ngl 99`) to the Radeon 780M iGPU:
 
 | Model / Backend | Total Size *(Shard 1)* | WikiText-2 PPL | Quality Verdict | `pp128` (tok/s) | `tg64` (tok/s) |
 |---|---:|---:|---|---:|---:|
 | `TRELLIS35` — Ryzen 7 8845HS CPU (`-ngl 0 -t 8`) | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | Usable, zero loops | 38.69 | 14.51 |
 | `UD-TRELLIS` — Ryzen 7 8845HS CPU (`-ngl 0 -t 8`) | 23.84 GiB *(13.12)* | 7.55 ± 0.45 | Experimental (greedy loops) | 48.21 | 15.47 |
+| `TRELLIS35-Q6D` — Radeon 780M iGPU (`-ngl 99`) | 27.07 GiB *(16.35)* | 6.93 ± 0.40 | Best overall, zero loops | 103.66 | 21.16 |
 | `TRELLIS35` — Radeon 780M iGPU (`-ngl 99`) | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | Usable, zero loops | 102.25 | 23.13 |
 | `UD-TRELLIS` — Radeon 780M iGPU (`-ngl 99`) | 23.84 GiB *(13.12)* | 7.55 ± 0.45 | Experimental (greedy loops) | 113.28 | 23.70 |
 
+#### Native Multi-Token Prediction (`--spec-type draft-mtp`) on `dpx` DDR4 CPU (`-t 8 -fa 1 -c 2048 --temp 0 -n 200`)
+
+`Qwen4-35B-A3B` ships with an embedded 1-layer MTP draft head (`blk.40.*` + `blk.40.nextn.*`) that runs out of the box with Trellis using zero extra model RAM:
+
+| Model & Mode | Total Size *(Shard 1)* | WikiText-2 PPL | Acceptance Rate | Code (`tok/s`) | Prose (`tok/s`) |
+|---|---:|---:|---:|---:|---:|
+| `UD-Q4_K_M` (no MTP) | 32.76 GiB *(22.04)* | 7.41 ± 0.44 | — | 9.13 | — |
+| `UD-Q4_K_M` + MTP (`n=3`) | 32.76 GiB *(22.04)* | 7.41 ± 0.44 | 79.3% *(code)* | 13.53 | — |
+| `TRELLIS35` (no MTP) | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | — | 12.30 | 12.33 |
+| `TRELLIS35` + MTP (`n=3`) | 26.58 GiB *(15.86)* | 7.22 ± 0.42 | 86.3% *(code)* / 51.3% *(prose)* | 17.01 | 11.75 |
+| `TRELLIS35-Q6D` (no MTP) | 27.07 GiB *(16.35)* | 6.93 ± 0.40 | — | 10.74 | 10.74 |
+| `TRELLIS35-Q6D` + MTP (`n=3` code / `n=2` prose) | 27.07 GiB *(16.35)* | 6.93 ± 0.40 | 87.5% *(code)* / 59.8% *(prose)* | 16.01 | 11.94 |
+
 *Notes:*
-- **`TRELLIS35` (`26.58 GiB`) is the recommended `Qwen4-35B-A3B` build.** Compared to `UD-Q4_K_M`, it is 6.2 GiB smaller, faster (`+24–37%` `tg128`, `+16%` `pp128` on DDR4), slightly lower on WikiText-2 PPL (`7.22` vs `7.41`, within error bars), and produced zero repetition loops. However, `UD-Q3_K_XL` still had lower PPL (`7.01`), and `UD-Q4_K_M` produced richer prose in qualitative tests.
+- **`TRELLIS35-Q6D` (`27.07 GiB` total, `16.35 GiB` Shard 1)** keeps all 391 2D dense projections + `output.weight` in `Q6_K` (`imatrix`) and the 33B MoE experts in `TRELLIS35`. It achieves the lowest WikiText-2 PPL (`6.93 ± 0.40`), beating `UD-Q4_K_M` (`7.41`) and `UD-Q3_K_XL` (`7.01`), while staying 25.8% smaller and 17% faster than `UD-Q4_K_M` on DDR4 (`10.74` vs `9.18 tok/s` without MTP; `16.01` vs `13.53 tok/s` with MTP on code).
+- **`TRELLIS35` (`26.58 GiB` total, `15.86 GiB` Shard 1)** is ~6–8% faster than `TRELLIS35-Q6D` without MTP (`11.42–12.56` vs `10.74` on `dpx`; `23.13` vs `21.16` on Radeon 780M) with zero repetition loops and `7.22` PPL.
+- **MTP tradeoff:** On structured/coding workloads, `n=3` gives `+38–49%` lossless speedup (`16.01–17.01 tok/s` on DDR4 CPU). On open-ended prose where acceptance drops to ~51–60%, `n=3` can slightly slow down decode due to reading `output.weight` 3× per step; `n=2` with the smaller `Q6_K` `output.weight` in `TRELLIS35-Q6D` still gave `+11.2%` on prose (`11.94` vs `10.74 tok/s`).
 - **`UD-TRELLIS` (`23.84 GiB`) is NOT recommended as a clean daily driver.** Even though its PPL (`7.55`) is close to `UD-Q4_K_M` (`7.41`) and it is faster on Zen 4 / 780M, raw greedy prompt testing exposed exact repetition loops (see below).
 
 ---
@@ -139,6 +156,7 @@ Perplexity hides failure modes. All `LFM3-1.7B` models were tested on 8 greedy p
 - **`LFM3-1.7B-TRELLIS35-256-AWQ` (`830 MiB`, 11s pre-Hadamard AWQ, `19.53` 48c PPL):** Fixed the broken P1 Canberra rationale from data-free `TRELLIS35-256` and passed P2–P6 + P8 cleanly with zero Hessians (`-1.24` PPL vs data-free `20.77`, beating `Q4_0` `19.81`), though full 65K Hessian-GPTQ still beats it by `0.89–1.19` PPL.
 - **`LFM3-1.7B-TRELLIS25` (`655 MiB`, `49.70` 48c PPL) — UNUSABLE:** Fails coding (`return all(0, 1, 2, 3, ..., 28,`), fails European capitals (`"The capital of the United States" (i.e., "Washington")`), and loops (`"The sky is blue because of the presence of the sky's blue color."`, `"(1) (2) (3) ... (32)"`). Pre-Hadamard folding dropped its 48c PPL to `39.08`, which is still too degraded for daily use on 1.7B.
 - **`LFM3-1.7B-TRELLIS2` (`579 MiB`, `38.18` 48c PPL) — UNUSABLE:** Severe hallucinations (`"Sydney is a city in New South America"`, `"The sky is blue because it contains a lot of water"`) and degenerate loops (`"# # # # # # ..."`).
+- **`Qwen4-35B-A3B-TRELLIS35-Q6D` (`16.35 GiB` Shard 1, `6.93` PPL):** Cleanest `Qwen4` quant tested — zero loops, the only model to finish P2 train math cleanly to `1:30 PM` within 128 tokens, and the sharpest technical prose on P5 (P4 still produced a `# TODO` stub + algorithm prose under raw completion just like `UD-Q4_K_M`, and P6 retained the MCQ quirk with one valid option).
 - **`Qwen4-35B-A3B-TRELLIS35` (`15.86 GiB` Shard 1, `7.22` PPL):** Zero repetition loops across all 6 prompts; correct on factual QA, logic, primes, and step-by-step math setup (drifted into follow-up questions after one correct sentence on P5).
 - **`Qwen4-35B-A3B-UD-TRELLIS` (`13.12 GiB` Shard 1, `7.55–7.59` PPL) — EXPERIMENTAL:** Unfolded `UD-TRELLIS` (`7.56` PPL) entered exact verbatim repetition loops on P1 and P3 under raw greedy decoding (`repeat_penalty = 1.0`). Applying zero-runtime-cost pre-Hadamard AWQ folding (`UD-TRELLIS-AWQ`) eliminated both loops and produced a complete, bug-free `merge_intervals` on P4, but left WikiText-2 PPL flat (`7.59` vs `7.56`) and retained an MCQ-formatting quirk on P5. `TRELLIS35` remains the better all-round `Qwen4` quant.
 
@@ -239,6 +257,7 @@ trellis-llm/
 ├── encoders/
 │   ├── encode_gguf_trellis35.py           # Generic streaming F16/Q8_0 -> TRELLIS35 encoder
 │   ├── triton_viterbi_trellis256.py       # v2 Triton CUDA kernels (T35_256 / T25 / T35_128)
+│   ├── build_qwen4_trellis35_q6d.py       # Qwen4-35B-A3B Q6_K dense+head + TRELLIS35 MoE hybrid (6.93 PPL)
 │   ├── build_qwen4_ud_trellis_gguf.py     # Qwen4-35B-A3B mixed UD-TRELLIS encoder (experimental)
 │   ├── build_lfm3_v2_gguf.py              # Fast data-free LFM3 QK=256 encoder
 │   ├── triton_viterbi_trellis35.py        # v1 Triton CUDA 2D Viterbi kernel
