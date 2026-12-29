@@ -1,5 +1,7 @@
 # `trellis-llm`
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 Custom Zero-LUT Trellis Coded Quantization (TCQ) formats and CPU/Vulkan kernels for `llama.cpp`, inspired by [QTIP](https://arxiv.org/abs/2406.11235) and Ungerboeck Trellis Coded Quantization.
 
 **What this is for:** Single-batch (`batch = 1`) local LLM inference on memory-bandwidth-bound DDR4/DDR5 CPUs and unified-memory iGPUs. It shrinks weight transfers from RAM and spends idle CPU/iGPU cycles reconstructing weights on the fly using a 16-byte register codebook and a fast Hadamard rotation.
@@ -284,3 +286,20 @@ trellis-llm/
 - **Trellis Coded Quantization (TCQ):** G. Ungerboeck (1982); M. W. Marcellin & T. R. Fischer (1990).
 - **GPTQ:** Elias Frantar et al. (*ICLR 2023*).
 - **`llama.cpp` / GGML:** Georgi Gerganov and contributors.
+
+---
+
+## License
+
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
+This repository is licensed under the **MIT + No Capture License (MITNC-1.1)** — see [LICENSE](LICENSE).
+
+- **SPDX:** `LicenseRef-MITNC-1.1`
+- **What it is:** MIT-style rights (use, copy, modify, merge, publish, distribute, sublicense, sell) for everyone **except an "Excluded Party"** — any lab that trains on public knowledge and then (i) blocks or degrades lawful science/software/security/AI-ML research for the public while keeping its own internal model unrestricted, or (ii) VIP-gates frontier capabilities it withholds from the public on fair terms. Stop the conduct and rights come back after 30 consecutive days. The full definition, safe harbors, and cure terms are in Section 2 of [LICENSE](LICENSE); the LICENSE text is the whole rule, there is no registry or blacklist.
+- **Your AI tools still work:** a non-excluded user can paste this code into any AI service for their own purposes; the service gets only ephemeral session inference and transient caching, never training, evaluation, or distillation rights.
+- **Source-available, not OSI open source.** The terms discriminate by conduct, which the Open Source Definition forbids; GitHub shows it as `Other`. Incompatible with OSI-only distros and GPL/AGPL copyleft.
+- **Scope:** applies to all original code, kernels, encoders, patches, tools, tests, and documentation authored for `trellis-llm`. Upstream `llama.cpp` / GGML code referenced by `patches/llama-trellis.patch` remains under its own upstream MIT License; third-party credits above are unchanged.
+- **Source file headers:** every first-party `.py`, `.c`, and `.sh` file carries the two-line header `SPDX-License-Identifier: LicenseRef-MITNC-1.1` / `Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE`.
+- **Supersedes:** the earlier hand-written "MIT-Derived License (Anthropic Exclusion)" (commit `d5b18fa`), which named a single company; MITNC-1.1 replaces the name with a conduct-based rule. Copies already distributed under the earlier license remain under it. The prior text is in git history.
+- **Upstream:** <https://github.com/the-shop/mitnc> (v1.1). Not legal advice.

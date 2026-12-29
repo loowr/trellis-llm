@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """
 Streaming Qwen4-35B-A3B Q8_0 -> UD-TRELLIS GGUF encoder (< 1 GiB host RAM).
 

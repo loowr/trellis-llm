@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """
 Builds LFM3-1.7B TRELLIS35_256 (GGML type 50, 3.5625 bpw) and TRELLIS25 (GGML type 49,
 2.5625 bpw) GGUFs from LFM3-1.7B-F16.gguf using Triton CUDA Viterbi + imatrix col_w

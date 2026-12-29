@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """
 Fused Triton CUDA Viterbi encoders for Block-256 / Block-128 2D vector trellis types
 (GGML type 49 TRELLIS25, type 50 TRELLIS35_256, type 47 TRELLIS35), plus GGUF/imatrix

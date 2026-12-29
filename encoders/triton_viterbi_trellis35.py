@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """
 Fused Triton CUDA 12-bit 2D Vector Trellis Viterbi Encoder for TRELLIS35 (3.625 bpw,
 58 B / 128 weights, 4 steps x 7 bits -> 2 weights/step, 0-byte LUT!) on RTX 2080 SUPER (sm_75).

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """
 Fused Triton CUDA 10-bit 3-bit Row-Continuous Viterbi Encoder for RTX 2080 SUPER (sm_75).
 Bit-exact with ggml's v2/v3 continuous-state TRELLIS3 AVX2 decoder!

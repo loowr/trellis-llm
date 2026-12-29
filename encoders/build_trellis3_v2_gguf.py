@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """
 TRELLIS3 v2 GGUF Encoder (3.125 bpw, 0-byte LUT, Row-Continuous 10-bit State):
   - Collects FULL-RANK per-layer Hessians H = (1/N) X^T X from 65,536 tokens

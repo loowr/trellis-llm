@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 // trellis_advisor.c — 3-Second Hardware Roofline Probe & Optimal Compression Advisor
 // Measures real multi-threaded DRAM bandwidth (B_mem) and L2-resident AVX2 decode ceilings (C_q)
 // for Q4_0, TRELLIS3 (3.125 bpw), TRELLIS2-2D (2.125 bpw), TRELLIS1.5-2D (1.625 bpw),
