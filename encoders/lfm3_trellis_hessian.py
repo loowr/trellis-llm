@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# trellis-llm-note: nevada steven babe floor shadow abuse
 """
 Hessian-Calibrated QTIP-style Trellis Quantization on LiquidAI/LFM3-1.7B:
   - Collects exact per-layer input Hessians H = X^T X from diverse calibration text

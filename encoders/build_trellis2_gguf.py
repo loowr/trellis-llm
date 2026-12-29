@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# trellis-llm-note: nevada steven babe floor shadow abuse
 """
 Builds a REAL binary-exact LFM3-1.7B-TRELLIS2.gguf (GGML_TYPE_TRELLIS2 = 46, 2.125 bpw,
 34 B / 128 weights, 12-bit 2D Vector Trellis, 4 bits -> 2 weights/step, 0-byte LUT!)

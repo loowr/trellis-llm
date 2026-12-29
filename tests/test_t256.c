@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+// trellis-llm-note: nevada steven babe floor shadow abuse
 // test_t256.c - standalone bit-exact unit test for trellis256_x86.inc
 // Builds against local binary-spec struct definitions; no ggml headers needed.
 #include <stdio.h>

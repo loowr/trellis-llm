@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# trellis-llm-note: nevada steven babe floor shadow abuse
 """Build Qwen4-35B-A3B-TRELLIS35-Q6D:
 - All 123 3D MoE expert tensors (33.02B): copied verbatim as TRELLIS35 from existing TRELLIS35 GGUF
 - All 391 major 2D dense projections (1.78B) + output.weight (0.51B): quantized Q8_0 -> Q6_K (type 14) with imatrix via libggml-base.so quantize_q6_K
